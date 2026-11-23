@@ -563,6 +563,11 @@ It prints `pmset -g sched` in full, including the one-off wake events macOS sche
 <skill-path>/scripts/mac-sleep-schedule.py
 ```
 
+- Status is a read-only sleep diagnosis: current power/battery, every saved power-source profile alongside live settings, global `SleepDisabled`, raw assertions and schedules, and Chinese explanations (dim on a TTY; `NO_COLOR` disables styling). Unknown setting keys remain visible.
+- The final AFK estimate assumes idle timers start now and the power source/lid/peripherals stay unchanged. Unbounded process or kernel assertions make sleep time unknown; finite assertion timeouts can renew. `sleep=0` disables idle sleep but does not cancel a scheduled sleep. Wake estimates skip events before the estimated sleep window, handle daily/weekly repeats, and distinguish background wake from a lit display. This is a timer heuristic, not an OS countdown or an upper bound; unlisted wakes remain possible.
+- Failed queries exit nonzero and never masquerade as no scheduled events. Run `uv run skills/systools/scripts/test_mac_sleep_schedule.py` from the repository root; tests use fake pmset responses and never change real power settings.
+- One-off system wake events (calendar alarms, DND timers) shown under "Scheduled power events" are macOS-managed and not touched by this script.
+
 **Typical scenarios:**
 - "What's my mac's sleep schedule?" → `mac-tweaks.py status sleep-schedule`; add `mac-sleep-schedule.py` when the question is why it did or didn't sleep
 - "Make my mac sleep at 5:00 and wake at 6:00" → `mac-tweaks.py set sleep-schedule sleep-0500-wake-0600`. For a pair that isn't listed, first add it to `SCHEDULE_PRESETS` in `mac-tweaks.py`
