@@ -111,7 +111,7 @@ Personal scripts for work tricks, productivity, and everyday life, plus agent sk
 
 ## Documentation
 
-- `skills/systools/scripts/mac-sleep-schedule.py` prints full sleep diagnostics and conditional AFK sleep/wake estimates; unknown assertions must never become a definite ETA. Run `uv run skills/systools/scripts/test_mac_sleep_schedule.py` when changing it. See `kb/docs/mac-sleep-diagnostics.md` before changing forecast logic or status output.
+- `skills/systools/scripts/mac-sleep-schedule.py` prints full sleep diagnostics, per-screen CoreGraphics sleep state and conditional AFK display-off/sleep/wake estimates; unknown assertions must never become a definite ETA. Enumerate online displays, not active ones (which omit sleeping screens). Run `uv run skills/systools/scripts/test_mac_sleep_schedule.py` when changing it. See `kb/docs/mac-sleep-diagnostics.md` before changing forecast logic or status output.
 
 - To clean the HONOR ALI-AN00 phone, use `honor-cleanup.py` (preview by default; `--apply` uninstalls). Its device identity and third-party app whitelist live at the top of the script. Run `uv run tests/test_honor_cleanup.py` when changing it.
 - `kb/docs/skill-invocation.md` — Read before changing skill invocation policies or synchronizing installed skills; explicit-only skills need both Claude Code and Codex settings.

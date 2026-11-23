@@ -51,7 +51,7 @@ SCHED = '''Scheduled power events:
 
 
 class StatusBehavior(unittest.TestCase):
-    def report(self, overrides=None, *, color=False, fail=None):
+    def report(self, overrides=None, *, color=False, fail=None, displays=((1, True, False),), display_error=None):
         outputs = {('-g',): LIVE, ('-g', 'custom'): CUSTOM,
                    ('-g', 'batt'): "Now drawing from 'Battery Power'\n44%; discharging",
                    ('-g', 'assertions'): ASSERTIONS, ('-g', 'sched'): SCHED}
@@ -63,10 +63,65 @@ class StatusBehavior(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with patch.object(app, 'run_pmset', side_effect=fake), patch.object(app, 'local_now', return_value=NOW), \
+                patch.object(app, 'read_display_states', return_value=list(displays), side_effect=display_error), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 patch.object(out, 'isatty', return_value=color), patch.dict(os.environ, {}, clear=True):
             code = app.main([])
         return code, out.getvalue(), err.getvalue()
+
+    def test_screen_awake_and_independent_display_timeout(self):
+        out = self.report()[1]
+        self.assertIn('内置屏 #1：亮屏', out)
+        self.assertIn('自动熄屏：约 10 分钟后', out)
+
+    def test_all_screens_asleep_do_not_wait_for_display_timer_again(self):
+        out = self.report(displays=((1, True, True), (2, False, True)))[1]
+        self.assertIn('外接/虚拟屏 #2：已熄屏', out)
+        self.assertIn('自动熄屏：当前所有在线显示器均已熄屏', out)
+        self.assertIn('系统休眠：条件性估计约 1 分钟后', out)
+
+    def test_mixed_displays_still_estimate_for_awake_screen(self):
+        out = self.report(displays=((1, True, True), (2, False, False)))[1]
+        self.assertIn('外接/虚拟屏 #2：亮屏', out)
+        self.assertIn('自动熄屏：约 10 分钟后', out)
+
+    def test_no_displays_and_query_failure_are_not_reported_as_all_asleep(self):
+        out = self.report(displays=())[1]
+        self.assertIn('没有在线显示器', out)
+        self.assertNotIn('当前所有在线显示器均已熄屏', out)
+        code, out, err = self.report(display_error=OSError('CoreGraphics unavailable'))
+        self.assertNotEqual(code, 0)
+        self.assertIn('屏幕状态未知', out)
+        self.assertIn('CoreGraphics unavailable', err)
+
+    def test_system_sleep_assertion_does_not_block_display_sleep(self):
+        raw = ASSERTIONS + ' pid 9(caffeinate): [0x456] 00:00:01 PreventUserIdleSystemSleep named: "job"\n'
+        self.assertIn('自动熄屏：约 10 分钟后', self.report({('-g', 'assertions'): raw})[1])
+
+    def test_display_sleep_blockers_unknown_and_finite(self):
+        raw = ASSERTIONS + ' pid 9(caffeinate): [0x456] 00:00:01 PreventUserIdleDisplaySleep named: "job"\n'
+        out = self.report({('-g', 'assertions'): raw})[1]
+        self.assertIn('自动熄屏：无法确定', out)
+        raw += ' Timeout will fire in 1200 secs Action=TimeoutActionRelease\n'
+        self.assertIn('自动熄屏：条件性估计约 20–30 分钟后', self.report({('-g', 'assertions'): raw})[1])
+
+    def test_active_display_summary_without_owner_is_uncertain(self):
+        raw = ASSERTIONS.replace('PreventUserIdleDisplaySleep 0', 'PreventUserIdleDisplaySleep 1')
+        self.assertIn('自动熄屏：无法确定', self.report({('-g', 'assertions'): raw})[1])
+
+    def test_disabled_display_timer_is_explicit(self):
+        out = self.report({('-g',): LIVE.replace('displaysleep 10', 'displaysleep 0')})[1]
+        self.assertIn('不会因空闲自动熄屏', out)
+
+    def test_user_activity_assertion_can_delay_display_sleep(self):
+        raw = ASSERTIONS + ' pid 9(caffeinate): [0x456] 00:00:01 UserIsActive named: "job"\n Timeout will fire in 1200 secs Action=TimeoutActionRelease\n'
+        out = self.report({('-g', 'assertions'): raw})[1]
+        self.assertIn('自动熄屏：条件性估计约 20–30 分钟后', out)
+        self.assertIn('系统休眠：条件性估计约 20–31 分钟后', out)
+
+    def test_unknown_user_activity_does_not_allow_definite_system_sleep(self):
+        raw = ASSERTIONS + ' pid 9(caffeinate): [0x456] 00:00:01 UserIsActive named: "job"\n'
+        self.assertIn('系统休眠：无法确定', self.report({('-g', 'assertions'): raw})[1])
 
     def test_all_sources_global_flags_and_unknown_keys_are_visible(self):
         code, out, _ = self.report()
@@ -150,6 +205,31 @@ class StatusBehavior(unittest.TestCase):
         out = self.report({('-g', 'sched'): 'Repeating power events:\n wake at strange-time every someday'})[1]
         self.assertIn('strange-time', out)
         self.assertIn('未能解析', out)
+
+
+class DisplayProbeBehavior(unittest.TestCase):
+    def test_online_api_keeps_sleeping_and_mirrored_screens(self):
+        cg = unittest.mock.Mock()
+
+        def online(limit, buffer, count):
+            count._obj.value = 2
+            if buffer is not None:
+                buffer[0], buffer[1] = 42, 43
+            return 0
+
+        cg.CGGetOnlineDisplayList.side_effect = online
+        cg.CGDisplayIsOnline.return_value = 1
+        cg.CGDisplayIsBuiltin.side_effect = lambda display: display == 42
+        cg.CGDisplayIsAsleep.side_effect = lambda display: display == 43
+        with patch.object(app.ctypes, 'CDLL', return_value=cg):
+            self.assertEqual(app.read_display_states(), [(42, True, False), (43, False, True)])
+        cg.CGGetActiveDisplayList.assert_not_called()
+
+    def test_api_error_is_not_an_empty_screen_list(self):
+        cg = unittest.mock.Mock()
+        cg.CGGetOnlineDisplayList.return_value = 1000
+        with patch.object(app.ctypes, 'CDLL', return_value=cg), self.assertRaisesRegex(OSError, 'CGError 1000'):
+            app.read_display_states()
 
 
 class ScheduleBehavior(unittest.TestCase):
