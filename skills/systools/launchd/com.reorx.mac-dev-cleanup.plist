@@ -8,6 +8,12 @@
     <key>ProgramArguments</key>
     <array>
         <string>/Users/reorx/Code/scripts/skills/systools/scripts/mac-dev-cleanup</string>
+        <!-- 2026-11-23, temporary: `codex delete` is paused (compression still runs).
+             Per-response token usage exists only in the rollouts, and Agent Session
+             Manager does not record Codex usage in its ledger yet. Remove these two
+             arguments once that ships: agent-session-manager kb/next-up.md. -->
+        <string>--codex-delete-days</string>
+        <string>36500</string>
     </array>
 
     <key>EnvironmentVariables</key>
