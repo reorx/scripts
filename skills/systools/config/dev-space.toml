@@ -349,13 +349,6 @@ idle_days = 7
 [projects.agent-session-manager]
 root = "~/Code/agent-session-manager"
 alert_size = "2GiB"
-# Frozen copies of real agent data used as acceptance baselines; their old mtimes make tmp-db-copies
-# take them, and the originals keep changing. Remove once the agy integration (P4) is done.
-protect = [
-  "tmp/2026-11-25-agy-integration/agy-base/fz",
-  "tmp/2026-11-23-codex-integration/cdx-p0-base/frozen",
-  "tmp/2026-11-23-codex-integration/cdx-p1-verify/codex-fz",
-]
 
 [[projects.agent-session-manager.rules]]
 id = "sparkle-tools"
