@@ -1,6 +1,6 @@
 ---
 name: systools
-description: "System ops toolkit for ports and macOS diagnostics. Use for: inspecting or killing what's on a port (\"what's on 3000\", \"port 8080 is taken\"); macOS health snapshots and live memory pressure — CPU temp, load, memory, swap, pageouts (\"how's my mac\", \"why is my mac slow\"); releasing leaked test resources — booted iOS simulators (plus idle simulators, old simulator logs and runtimes, old Device Support), agent-browser Chrome, the shared cargo target dir, the uv / go / pnpm / npm caches, expired codex sessions, browser code-sign clones under /var/folders (\"clean up simulators\", \"清理模拟器\", \"模拟器太占空间\", \"iOS DeviceSupport is huge\", \"清理 cargo 缓存\", \"清理 uv 缓存\", \"清理 pnpm/npm/go 缓存\", \"codex 会话太大\", \"~/.cache/uv is huge\", \"/var/folders is huge\", \"code_sign_clone\"); per-project cleanup rules, archiving to the LaCie drive and disk monitoring with dev-space (\"磁盘满了\", \"项目目录太大\", \"归档到 LaCie\", \"dev-space\"), and the 23:00 job that closes Hearthstone/Battle.net (\"关掉游戏\", \"炉石没关\"); WindowServer CPU/GPU (\"WindowServer is hot\", \"UI feels laggy\"); keeping the Mac awake up to 24h (\"keep my mac awake\", \"防止休眠\"); the daily pmset wake/sleep schedule (\"sleep my mac at 1am\", \"自动休眠计划\"); auditing launchd + cron jobs and Background Task Management items (\"定时任务\", \"why isn't my launch agent running\"); repairing PostgreSQL that won't start under brew services (\"lock file postmaster.pid already exists\", \"数据库起不来\"); and tuning the local monitoring stack's per-process CPU alerts (\"prl_vm_app alert is noisy\", \"调 CPU 告警阈值\"). macOS-only except port management."
+description: "System ops toolkit for ports and macOS diagnostics. Use for: inspecting or killing what's on a port (\"what's on 3000\", \"port 8080 is taken\"); macOS health snapshots and live memory pressure — CPU temp, load, memory, swap, pageouts (\"how's my mac\", \"why is my mac slow\"); releasing leaked test resources — booted iOS simulators (plus idle simulators, old simulator logs and runtimes, old Device Support), agent-browser Chrome, the shared cargo target dir, the uv / go / pnpm / npm caches, expired codex sessions, browser code-sign clones under /var/folders (\"clean up simulators\", \"清理模拟器\", \"模拟器太占空间\", \"iOS DeviceSupport is huge\", \"清理 cargo 缓存\", \"清理 uv 缓存\", \"清理 pnpm/npm/go 缓存\", \"codex 会话太大\", \"~/.cache/uv is huge\", \"/var/folders is huge\", \"code_sign_clone\"); per-project cleanup rules, archiving to the LaCie drive and disk monitoring with dev-space (\"磁盘满了\", \"项目目录太大\", \"归档到 LaCie\", \"dev-space\"), and the 23:00 job that closes Hearthstone/Battle.net (\"关掉游戏\", \"炉石没关\"); WindowServer CPU/GPU (\"WindowServer is hot\", \"UI feels laggy\"); fseventsd CPU and the services that keep it replaying event history (\"fseventsd 占用很高\", \"fseventsd is using 150% CPU\", \"photolibraryd loop\"); keeping the Mac awake up to 24h (\"keep my mac awake\", \"防止休眠\"); the daily pmset wake/sleep schedule (\"sleep my mac at 1am\", \"自动休眠计划\"); auditing launchd + cron jobs and Background Task Management items (\"定时任务\", \"why isn't my launch agent running\"); repairing PostgreSQL that won't start under brew services (\"lock file postmaster.pid already exists\", \"数据库起不来\"); and tuning the local monitoring stack's per-process CPU alerts (\"prl_vm_app alert is noisy\", \"调 CPU 告警阈值\"). macOS-only except port management."
 ---
 
 # systools
@@ -403,6 +403,50 @@ uv run <skill-path>/scripts/test_window_server_doctor.py
 - **Diff per client, not per process.** Clients are keyed by their registry id (`id 0x…` on the `+-o` line). A process that closes a client and opens another would show its old client's whole lifetime as a negative rate, hiding new work. A client missing from the first snapshot was opened during the window, so all of its time counts.
 - `IOUserClientCreator` names are cut to 16 chars (`Google Chrome He`), so the script takes the executable name from `ps -o comm=` for the listed pids. It keeps the ioreg name for processes that have exited.
 - Intel Macs have no `AGXDeviceUserClient`; section 5 then reports an error and the rest still runs.
+
+## macOS fseventsd Diagnostics
+
+### Find out why fseventsd is burning CPU, and stop it
+
+**Script:** `scripts/fsevents-doctor.py` (linked as `fsevents-doctor.py` in `~/.local/bin`)
+
+fseventsd's CPU almost never comes from files being written. A client makes it do the work, usually by asking for a replay of event history. The case behind this script (2026-11-30, macOS 26): disk at 98%, CacheDelete kept asking services to enumerate removed files (`_CacheDeleteEnumerateRemovedFiles`). photolibraryd and WallpaperAerialsExtension each replayed history from a saved event ID that never advanced, about 600M events behind. Every pass made fseventsd decompress and scan its gz history logs for ~100 s, then the next pass started at once. That went on for 9+ hours at 80–157% CPU.
+
+```bash
+# Diagnose, no sudo (~1 min: reads 60 min of unified log)
+fsevents-doctor.py
+
+# Stop stuck clients: SIGTERM to the system services among them, owned by you
+fsevents-doctor.py --fix
+
+# Name the busy client from fseventsd's own threads (needs root; run it in a real terminal,
+# sudo cannot prompt for a password under an agent's `!` prefix)
+sudo -E fsevents-doctor.py
+
+# Machine-readable; wider log window
+fsevents-doctor.py --json --log-minutes 180
+
+# Behaviour tests (20, the last one runs the real script without sudo)
+uv run <skill-path>/scripts/test_fsevents_doctor.py
+```
+
+**What it reports:** fseventsd CPU and its permission-check rate, the current FSEvents event ID, CacheDelete history replays grouped by process and start ID (how far behind, passes, average seconds per pass), free space on the data volume, and, as root, the busiest fseventsd threads. **Exit code:** 1 when a client is stuck or fseventsd is at ≥30% CPU, 0 otherwise, 2 on errors.
+
+**Reading the output:**
+
+- **STUCK** = the same start ID replayed ≥3 times, ≥50M events behind, with the last pass in the past 15 min, by a process that is still running the same executable. **ENDED** = the loop's process is gone. Clients that repeat a start ID close to now (imagent) or move forward every time (`deleted`) are cheap and are folded into a count.
+- **Fix it one client at a time.** Replays are served one at a time, so a second stuck client can be waiting behind the first. On 2026-11-30 WallpaperAerialsExtension had been queued behind photolibraryd (one pass took 2308 s) and took over fseventsd the moment photolibraryd was killed. Rerun after every fix.
+- `--fix` only signals executables under `/System`, `/usr/libexec` or `/usr/sbin` owned by you (or by `SUDO_USER`). launchd starts them again on demand. Neither restarted service resumed the loop that night. Apps and other users' processes are only reported.
+- **Low disk space is the likely trigger, not a proven one.** Free space had fallen from 21 GB to 7.6 GB just before; at 9 GB on the same afternoon there was no loop yet. Freeing space (`mac-dev-cleanup`, dev-space) is the durable fix.
+
+**Doing it by hand, and why it works:**
+
+- `log show --predicate 'process == "fseventsd"'` showing hundreds of `Resolve user group list` per second means fseventsd is checking permissions for a non-root client (`--info` on opendirectoryd shows `PROC: fseventsd RPC: getgrouplist` for uid 501). It does not prove the events are new.
+- Live event volume is a separate measure. Subscribe to FSEvents on `/` (a small Swift program: `kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes`; without `UseCFTypes` the paths are a C array and casting them to NSArray segfaults). Creating files yourself is the control experiment: if neither moves fseventsd, a client is driving it.
+- `top -c d -stats pid,command,msgsent,msgrecv,sysbsd` does not show the client: fseventsd's Mach traffic is its own calls to opendirectoryd.
+- `sudo sample fseventsd 5`: threads are named `com.apple.fseventsd.client.<pid>`. A busy one with `gzread`/`inflate` is replaying history. `sudo fs_usage -w -t 5 -f filesys fseventsd` shows it opening `/System/Volumes/Data/.fseventsd/<event id>` files in increasing order, ~270 per second.
+- The client's side: `log show --predicate 'eventMessage CONTAINS "consuming stream"'` gives `from ID: <n>` per pass and `consumeStream Time taken: <s>`. Default-level lines are kept only a few hours on this Mac, so investigate while it is happening.
+- Don't reach for `sudo rm -rf /.fseventsd` + reboot. It would also make every FSEvents client (Time Machine, Spotlight, Raycast) rescan, and restarting the stuck service is enough.
 
 ## macOS Keep-Awake
 
