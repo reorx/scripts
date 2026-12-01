@@ -14,6 +14,7 @@ The end-to-end test runs the real script without root.
 import importlib.machinery
 import importlib.util
 import json
+import plistlib
 import random
 import subprocess
 import sys
@@ -262,6 +263,246 @@ class AutoKillPolicy(unittest.TestCase):
         self.assertFalse(fd.can_auto_kill('', 'reorx', 'reorx'))
 
 
+VOL = 'DDBBDD29-4D05-41E8-AF54-4CD81F49081B'
+FSE = 'DB1FDE82-A1D3-4D61-B72F-4B8EABA4DC33'
+
+
+def find_section(domain: str, markers: dict[str, list[tuple[str, str, int]]]) -> str:
+    """One domain of `defaults find purge_markers` output, in the format macOS 26 prints."""
+    lines = [f"Found {len(markers)} keys in domain '{domain}': {{"]
+    for key, entries in markers.items():
+        lines.append(f'    "{key}" =     {{')
+        for vol, fse, evt in entries:
+            lines += [f'        "{vol}" =         (', f'            "{fse}",', f'            {evt}', '        );']
+        lines.append('    };')
+    lines.append('}')
+    return '\n'.join(lines)
+
+
+# 2026-12-01 15:31: the two stuck services, plus CacheDelete's own marker, which keeps up
+DEFAULTS_FIND = '\n'.join(
+    [
+        find_section(
+            'com.apple.wallpaper.extension.aerials',
+            {'com.apple.wallpaper.aerials.delete.purge_markers': [(VOL, FSE, 1_636_902_543)]},
+        ),
+        find_section(
+            'com.apple.photolibraryd',
+            {
+                'com.apple.photolibraryd.purgeNotification.3.purge_markers': [(VOL, FSE, 985_255_970)],
+                'com.apple.photolibraryd.purgeNotification.purge_markers': [(VOL, FSE, 985_256_823)],
+            },
+        ),
+        find_section('com.apple.CacheDelete', {'com.apple.cache_delete.purge_markers': [(VOL, FSE, 1_694_702_421)]}),
+    ]
+)
+
+
+class ParseMarkerFind(unittest.TestCase):
+    def test_reads_every_marker_with_its_domain(self):
+        got = {(m.domain, m.key, m.evt_id) for m in fd.parse_marker_find(DEFAULTS_FIND)}
+        self.assertEqual(
+            got,
+            {
+                (
+                    'com.apple.wallpaper.extension.aerials',
+                    'com.apple.wallpaper.aerials.delete.purge_markers',
+                    1_636_902_543,
+                ),
+                ('com.apple.photolibraryd', 'com.apple.photolibraryd.purgeNotification.3.purge_markers', 985_255_970),
+                ('com.apple.photolibraryd', 'com.apple.photolibraryd.purgeNotification.purge_markers', 985_256_823),
+                ('com.apple.CacheDelete', 'com.apple.cache_delete.purge_markers', 1_694_702_421),
+            },
+        )
+
+    def test_keeps_the_volume_and_stream_uuids(self):
+        (m,) = [m for m in fd.parse_marker_find(DEFAULTS_FIND) if m.evt_id == 985_255_970]
+        self.assertEqual((m.vol_uuid, m.fse_uuid), (VOL, FSE))
+
+    def test_round_trips_any_domains_keys_and_volumes(self):
+        """Property: whatever defaults prints for N domains, keys and volumes, every marker comes back."""
+        rng = random.Random(20261201)
+        hexdigits = '0123456789ABCDEF'
+
+        def uuid():
+            return '-'.join(''.join(rng.choice(hexdigits) for _ in range(n)) for n in (8, 4, 4, 4, 12))
+
+        for _ in range(200):
+            expected = set()
+            sections = []
+            for d in range(rng.randint(1, 4)):
+                domain = f'com.example.svc{d}.{rng.randint(0, 999)}'
+                markers = {}
+                for k in range(rng.randint(1, 3)):
+                    key = f'{domain}.purgeNotification.{k}.purge_markers'
+                    entries = [(uuid(), uuid(), rng.randint(0, 2**63)) for _ in range(rng.randint(1, 2))]
+                    markers[key] = entries
+                    expected |= {(domain, key, v, f, e) for v, f, e in entries}
+                sections.append(find_section(domain, markers))
+            got = {
+                (m.domain, m.key, m.vol_uuid, m.fse_uuid, m.evt_id) for m in fd.parse_marker_find('\n'.join(sections))
+            }
+            self.assertEqual(got, expected)
+
+
+class MarkersFor(unittest.TestCase):
+    def test_picks_the_markers_a_stuck_stream_started_from(self):
+        markers = fd.parse_marker_find(DEFAULTS_FIND)
+        got = {m.key for m in fd.markers_for(markers, {985_255_970, 985_256_823})}
+        self.assertEqual(
+            got,
+            {
+                'com.apple.photolibraryd.purgeNotification.3.purge_markers',
+                'com.apple.photolibraryd.purgeNotification.purge_markers',
+            },
+        )
+
+    def test_a_marker_that_keeps_up_is_never_picked(self):
+        markers = fd.parse_marker_find(DEFAULTS_FIND)
+        self.assertEqual(fd.markers_for(markers, {1_635_013_416}), [])
+
+
+class MarkerXml(unittest.TestCase):
+    def test_is_a_plist_dict_of_volume_to_stream_uuid_and_integer_id(self):
+        doc = (
+            '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">'
+            + fd.marker_xml(VOL, FSE, 1_699_796_878)
+            + '</plist>'
+        )
+        value = plistlib.loads(doc.encode())
+        self.assertEqual(value, {VOL: [FSE, 1_699_796_878]})
+        self.assertIsInstance(value[VOL][1], int)
+
+
+class AdvanceAndRestart(unittest.TestCase):
+    """The owner writes its old marker back when the pass it is in finishes, so ordering matters."""
+
+    def run_fix(self, exits_after_polls):
+        markers = [m for m in fd.parse_marker_find(DEFAULTS_FIND) if m.domain == 'com.apple.photolibraryd']
+        store = {m.key: m.evt_id for m in markers}
+        state = {'terminated': False, 'polls': 0}
+        calls = []
+
+        def write(m, evt_id):
+            calls.append(('write', m.key))
+            store[m.key] = evt_id
+
+        def terminate(pid):
+            calls.append(('terminate', pid))
+            state['terminated'] = True
+
+        def alive(pid):
+            if not state['terminated']:
+                return True
+            state['polls'] += 1
+            if state['polls'] > exits_after_polls:
+                for m in markers:  # the pass in flight ends and saves its in-memory start ID
+                    store[m.key] = m.evt_id
+                return False
+            return True
+
+        result = fd.advance_and_restart(
+            4703,
+            markers,
+            1_699_796_878,
+            write=write,
+            terminate=terminate,
+            alive=alive,
+            sleep=lambda s: None,
+            timeout=60,
+        )
+        return result, store, calls
+
+    def test_markers_hold_the_new_id_after_the_old_process_exits(self):
+        result, store, _ = self.run_fix(exits_after_polls=5)
+        self.assertTrue(result['exited'])
+        self.assertEqual(set(store.values()), {1_699_796_878})
+
+    def test_writes_before_terminating_and_again_after_exit(self):
+        _, _, calls = self.run_fix(exits_after_polls=0)
+        self.assertEqual([c[0] for c in calls], ['write', 'write', 'terminate', 'write', 'write'])
+
+    def test_reports_a_process_that_does_not_exit(self):
+        result, store, _ = self.run_fix(exits_after_polls=10**9)
+        self.assertFalse(result['exited'])
+
+    def test_a_client_without_a_marker_is_still_restarted(self):
+        calls = []
+        result = fd.advance_and_restart(
+            509,
+            [],
+            1,
+            write=lambda m, e: calls.append('write'),
+            terminate=lambda pid: calls.append('terminate'),
+            alive=lambda pid: False,
+            sleep=lambda s: None,
+        )
+        self.assertEqual(calls, ['terminate'])
+        self.assertEqual(result['markers'], [])
+
+
+LOW_DISK_LOG = '\n'.join(
+    [
+        '2026-12-01 12:47:31.806 Df deleted[5986:890288f] [com.apple.cache_delete:daemon] caught VQ_NEARLOWDISK on "/System/Volumes/Data"',
+        '2026-12-01 12:47:31.810 Df deleted[5986:890288f] [com.apple.cache_delete:daemon]  processLowDiskVolume: CD_NEAR_LOW_DISK_EVENT',
+        '2026-12-01 12:58:39.001 Df deleted[5986:890288f] [com.apple.cache_delete:daemon] caught VQ_LOWDISK on "/System/Volumes/Data"',
+        '2026-12-01 13:16:45.500 Df deleted[5986:890288f] [com.apple.cache_delete:daemon] caught VQ_DESIREDDISK on "/System/Volumes/Data"',
+        consuming('12:47:40.273', 'photolibraryd', 4703, 985_255_970),
+    ]
+)
+
+
+class ParseLowDisk(unittest.TestCase):
+    def test_reads_the_volume_threshold_events_deleted_caught(self):
+        got = [(e.kind, e.time.strftime('%H:%M:%S')) for e in fd.parse_low_disk_events(LOW_DISK_LOG)]
+        self.assertEqual(
+            got, [('VQ_NEARLOWDISK', '12:47:31'), ('VQ_LOWDISK', '12:58:39'), ('VQ_DESIREDDISK', '13:16:45')]
+        )
+
+    def test_the_replay_parser_ignores_them(self):
+        (s,) = fd.parse_replay_log(LOW_DISK_LOG)
+        self.assertEqual((s.proc, s.passes), ('photolibraryd', 1))
+
+
+def verdict_data(**over):
+    data = {
+        'stuck': [],
+        'ended': [],
+        'fseventsd_cpu': 0.0,
+        'disk_free_gib': 50.0,
+        'low_disk_events': [],
+    }
+    data.update(over)
+    return data
+
+
+STUCK_ROW = {
+    'proc': 'photolibraryd',
+    'pid': 4703,
+    'from_id': 985_255_970,
+    'behind': 709_059_733,
+    'passes': 38,
+    'avg_seconds': 107.9,
+}
+
+
+class Verdict(unittest.TestCase):
+    def test_the_fix_hint_says_restarting_alone_is_not_enough(self):
+        text = '\n'.join(fd.verdict(verdict_data(stuck=[STUCK_ROW])))
+        self.assertIn('--fix', text)
+        self.assertIn('purge marker', text)
+        self.assertNotIn('does not resume the loop', text)
+
+    def test_low_disk_events_are_named_as_the_trigger(self):
+        events = [{'kind': 'VQ_NEARLOWDISK', 'time': '2026-12-01 12:47:31'}]
+        text = '\n'.join(fd.verdict(verdict_data(stuck=[STUCK_ROW], low_disk_events=events, disk_free_gib=8.4)))
+        self.assertIn('VQ_NEARLOWDISK', text)
+        self.assertNotIn('not proven', text)
+
+    def test_healthy(self):
+        self.assertEqual(fd.verdict(verdict_data()), ['fseventsd looks healthy.'])
+
+
 class EndToEnd(unittest.TestCase):
     def test_runs_without_root_and_emits_json(self):
         proc = subprocess.run(
@@ -279,6 +520,7 @@ class EndToEnd(unittest.TestCase):
             'replay_streams',
             'stuck',
             'disk_free_gib',
+            'low_disk_events',
             'sample',
         ):
             self.assertIn(key, data)

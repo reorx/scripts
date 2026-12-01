@@ -415,13 +415,14 @@ uv run <skill-path>/scripts/test_window_server_doctor.py
 
 **Script:** `scripts/fsevents-doctor.py` (linked as `fsevents-doctor.py` in `~/.local/bin`)
 
-fseventsd's CPU almost never comes from files being written. A client makes it do the work, usually by asking for a replay of event history. The case behind this script (2026-11-30, macOS 26): disk at 98%, CacheDelete kept asking services to enumerate removed files (`_CacheDeleteEnumerateRemovedFiles`). photolibraryd and WallpaperAerialsExtension each replayed history from a saved event ID that never advanced, about 600M events behind. Every pass made fseventsd decompress and scan its gz history logs for ~100 s, then the next pass started at once. That went on for 9+ hours at 80–157% CPU.
+fseventsd's CPU almost never comes from files being written. A client makes it do the work, usually by asking for a replay of event history. The case behind this script (2026-11-30 and again 12-01, macOS 26): when free space dropped below the volume's low-disk threshold, CacheDelete kept asking services to enumerate removed files (`_CacheDeleteEnumerateRemovedFiles`). Each service does that by replaying FSEvents history from its saved **purge marker** (an event ID in its preferences, key `*.purge_markers`). A replay that finds no removed file saves the same ID back, so photolibraryd's marker stayed ~700M events behind, and WallpaperAerialsExtension's stayed ~600M behind. Every request made fseventsd decompress and scan its gz history logs for ~108 s, and requests came back to back for hours at 80–157% CPU.
 
 ```bash
 # Diagnose, no sudo (~1 min: reads 60 min of unified log)
 fsevents-doctor.py
 
-# Stop stuck clients: SIGTERM to the system services among them, owned by you
+# Fix stuck clients that are system services of yours: move their purge markers to the
+# current event ID, SIGTERM them, write the markers again once they have exited
 fsevents-doctor.py --fix
 
 # Name the busy client from fseventsd's own threads (needs root; run it in a real terminal,
@@ -431,18 +432,23 @@ sudo -E fsevents-doctor.py
 # Machine-readable; wider log window
 fsevents-doctor.py --json --log-minutes 180
 
-# Behaviour tests (20, the last one runs the real script without sudo)
+# Behaviour tests (35, the last one runs the real script without sudo)
 uv run <skill-path>/scripts/test_fsevents_doctor.py
+
+# Every purge marker on the machine, and how far behind each one is
+defaults find purge_markers
 ```
 
-**What it reports:** fseventsd CPU and its permission-check rate, the current FSEvents event ID, CacheDelete history replays grouped by process and start ID (how far behind, passes, average seconds per pass), free space on the data volume, and, as root, the busiest fseventsd threads. **Exit code:** 1 when a client is stuck or fseventsd is at ≥30% CPU, 0 otherwise, 2 on errors.
+**What it reports:** fseventsd CPU and its permission-check rate, the current FSEvents event ID, CacheDelete history replays grouped by process and start ID (how far behind, passes, average seconds per pass), the low-disk events `deleted` caught in the same window (`VQ_NEARLOWDISK` / `VQ_LOWDISK` / `VQ_DESIREDDISK`), free space on the data volume, and, as root, the busiest fseventsd threads. **Exit code:** 1 when a client is stuck or fseventsd is at ≥30% CPU, 0 otherwise, 2 on errors.
 
 **Reading the output:**
 
 - **STUCK** = the same start ID replayed ≥3 times, ≥50M events behind, with the last pass in the past 15 min, by a process that is still running the same executable. **ENDED** = the loop's process is gone. Clients that repeat a start ID close to now (imagent) or move forward every time (`deleted`) are cheap and are folded into a count.
 - **Fix it one client at a time.** Replays are served one at a time, so a second stuck client can be waiting behind the first. On 2026-11-30 WallpaperAerialsExtension had been queued behind photolibraryd (one pass took 2308 s) and took over fseventsd the moment photolibraryd was killed. Rerun after every fix.
-- `--fix` only signals executables under `/System`, `/usr/libexec` or `/usr/sbin` owned by you (or by `SUDO_USER`). launchd starts them again on demand. Neither restarted service resumed the loop that night. Apps and other users' processes are only reported.
-- **Low disk space is the likely trigger, not a proven one.** Free space had fallen from 21 GB to 7.6 GB just before; at 9 GB on the same afternoon there was no loop yet. Freeing space (`mac-dev-cleanup`, dev-space) is the durable fix.
+- `--fix` only touches executables under `/System`, `/usr/libexec` or `/usr/sbin` owned by you (or by `SUDO_USER`). It finds markers with `defaults find purge_markers` (through cfprefsd) and matches them on the stuck start ID, then writes them with `defaults write <container plist path>`. The order matters: the pass in flight saves the old ID when it ends, which is why the markers are written again after the process exits. launchd starts the service again on demand. On 12-01 photolibraryd's pass went from 108 s to 0.3 s. Apps and other users' processes are only reported.
+- **Restarting alone does not fix it.** The new process reads the same old marker. On 11-30 a restart seemed to work only because a cleanup had lifted free space above the threshold the same hour. The next day the loop came back with the same start IDs once the disk filled again.
+- **The marker still never advances by itself.** It falls behind by ~100M events a day (~0.15 s of replay per million events behind), so after about a week each pass is slow again. Rerun `--fix` when a pass averages tens of seconds.
+- **Low disk space is the trigger (proven 12-01).** Every loop began right after `deleted` logged `caught VQ_NEARLOWDISK` or `VQ_LOWDISK`. On this 494 GB volume NEARLOWDISK fires at ~11.8 GB free, and `VQ_DESIREDDISK` (the all-clear) at ~12.3 GB. A loop can run on for 20+ minutes after the all-clear. Each photolibraryd launch also replays twice at start-up ("Processing purging events at start up"). Freeing space (`mac-dev-cleanup`, dev-space) removes the trigger, and `--fix` makes each replay cheap.
 
 **Doing it by hand, and why it works:**
 
@@ -451,7 +457,8 @@ uv run <skill-path>/scripts/test_fsevents_doctor.py
 - `top -c d -stats pid,command,msgsent,msgrecv,sysbsd` does not show the client: fseventsd's Mach traffic is its own calls to opendirectoryd.
 - `sudo sample fseventsd 5`: threads are named `com.apple.fseventsd.client.<pid>`. A busy one with `gzread`/`inflate` is replaying history. `sudo fs_usage -w -t 5 -f filesys fseventsd` shows it opening `/System/Volumes/Data/.fseventsd/<event id>` files in increasing order, ~270 per second.
 - The client's side: `log show --predicate 'eventMessage CONTAINS "consuming stream"'` gives `from ID: <n>` per pass and `consumeStream Time taken: <s>`. Default-level lines are kept only a few hours on this Mac, so investigate while it is happening.
-- Don't reach for `sudo rm -rf /.fseventsd` + reboot. It would also make every FSEvents client (Time Machine, Spotlight, Raycast) rescan, and restarting the stuck service is enough.
+- Why the loop starts: `log show --predicate 'processID == <client pid>'` shows `got notifications` / `enumerating directories for notification ID: ...` right after deleted's `caught VQ_...`. Then `copyPurgeMarker(...): returning PurgeMarker ... evt_id: <n>` and, at the end, `fsEventStreamCallback, eventID: <n> historyDone` followed by `setPurgeMarker` with the same `<n>`.
+- Don't reach for `sudo rm -rf /.fseventsd` + reboot. It would also make every FSEvents client (Time Machine, Spotlight, Raycast) rescan, and moving the marker is enough.
 
 ## macOS Keep-Awake
 

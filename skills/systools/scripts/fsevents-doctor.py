@@ -5,11 +5,13 @@
 """fsevents-doctor: find out why fseventsd is burning CPU, and stop it.
 
 fseventsd's CPU rarely comes from files being written: it comes from a client asking it
-for work. The case this was built for (2026-11-30, macOS 26): under low disk space
+for work. The case this was built for (2026-11-30 and 12-01, macOS 26): once free space
+drops below the volume's low-disk threshold (VQ_NEARLOWDISK, ~11.8 GB on a 500 GB disk),
 CacheDelete keeps asking services to enumerate removed files, and each one does it by
-replaying FSEvents history from a saved event ID. photolibraryd and
-WallpaperAerialsExtension never advanced theirs, so every ~100 s they made fseventsd
-decompress and scan ~600M history events again, for 9+ hours.
+replaying FSEvents history from a saved event ID, its "purge marker". When a replay finds
+no removed file, the service saves the same ID back, so the marker never moves:
+photolibraryd's sat ~700M events behind and every request cost fseventsd ~108 s of
+decompressing and scanning history, back to back, for hours.
 
 Checks:
   1. fseventsd CPU and its permission-check rate (`Resolve user group list` per second:
@@ -17,13 +19,18 @@ Checks:
   2. CacheDelete history replays in the unified log (`consuming stream ... from ID`),
      grouped per process and start ID; a stream replayed again and again from far
      behind the current event ID is reported as stuck
-  3. Free space on the data volume (low space is what drives CacheDelete's purges)
+  3. The low-disk events deleted caught in the same window (`caught VQ_...`), and free space
   4. With root: `sample fseventsd`. Its threads are named
      `com.apple.fseventsd.client.<pid>`, so the busy one names the client directly.
 
-`--fix` sends SIGTERM to stuck clients that are macOS system services owned by you
-(paths under /System, /usr/libexec, /usr/sbin); launchd starts them again on demand
-and the new process does not resume the loop. Anything else is only reported.
+`--fix`, for stuck clients that are macOS system services owned by you (paths under
+/System, /usr/libexec, /usr/sbin): sets their purge markers (found with
+`defaults find purge_markers`, matched on the stuck start ID) to the current event ID,
+sends SIGTERM, and writes the markers again once the process has exited, because the
+pass in flight saves the old ID when it ends. launchd starts the service again on demand.
+Restarting alone does not help: the new process reads the same old marker. Anything
+else is only reported. The marker still does not advance by itself afterwards, so it
+falls behind again by ~100M events a day.
 """
 
 from __future__ import annotations
@@ -31,6 +38,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import getpass
+import glob
 import json
 import os
 import re
@@ -40,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 
@@ -59,12 +68,17 @@ IDLE_LEAVES = (
     'read  (in libsystem_kernel',
 )
 HISTORY_FRAMES = ('gzread', 'inflate')
+EXIT_TIMEOUT = 300.0  # SIGTERM lets the service finish its pass first; a pass took up to ~140 s
 
 LOG_LINE = re.compile(r'^(?P<ts>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)\s+\S+\s+(?P<proc>.+?)\[(?P<pid>\d+):[0-9a-f]+\]\s')
 FROM_ID = re.compile(r'consuming stream .*from ID: (\d+)')
 TAKEN = re.compile(r'consumeStream Time taken: ([\d.]+)')
+VQ_EVENT = re.compile(r'caught (VQ_\w+)')
 SAMPLE_LINE = re.compile(r'^(?P<indent>[\s+!:|]*)(?P<count>\d+) (?P<frame>.*)$')
 CLIENT_THREAD = re.compile(r'com\.apple\.fseventsd\.client\.(\d+)')
+FIND_DOMAIN = re.compile(r"^Found \d+ keys? in domain '([^']+)'", re.M)
+MARKER_KEY = re.compile(r'"(?P<key>[^"]+\.purge_markers)"\s*=\s*\{(?P<body>[^{}]*)\}')
+MARKER_ENTRY = re.compile(r'"(?P<vol>[0-9A-Fa-f-]+)"\s*=\s*\(\s*"(?P<fse>[0-9A-Fa-f-]+)",\s*(?P<evt>\d+)\s*\)')
 
 
 @dataclass
@@ -85,6 +99,23 @@ class SampleThread:
     client_pid: int | None
     busy: int
     replaying_history: bool
+
+
+@dataclass(frozen=True)
+class Marker:
+    """A CacheDelete purge marker: where a service's next removed-files replay starts."""
+
+    domain: str
+    key: str
+    vol_uuid: str
+    fse_uuid: str
+    evt_id: int
+
+
+@dataclass
+class LowDiskEvent:
+    time: datetime
+    kind: str
 
 
 # ── parsing (pure) ────────────────────────────────────────────────────────────
@@ -187,6 +218,76 @@ def can_auto_kill(path: str, owner: str, me: str) -> bool:
     return bool(path) and owner == me and path.startswith(AUTO_KILL_PREFIXES)
 
 
+def parse_low_disk_events(text: str) -> list[LowDiskEvent]:
+    """deleted's `caught VQ_NEARLOWDISK / VQ_LOWDISK / VQ_DESIREDDISK` lines, in log order."""
+    events = []
+    for line in text.splitlines():
+        if (m := LOG_LINE.match(line)) and (v := VQ_EVENT.search(line)):
+            events.append(LowDiskEvent(datetime.strptime(m['ts'], '%Y-%m-%d %H:%M:%S.%f'), v[1]))
+    return events
+
+
+def parse_marker_find(text: str) -> list[Marker]:
+    """Every purge marker in `defaults find purge_markers` output (old-style plist per domain)."""
+    markers = []
+    heads = list(FIND_DOMAIN.finditer(text))
+    for i, head in enumerate(heads):
+        section = text[head.end() : heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+        for k in MARKER_KEY.finditer(section):
+            for e in MARKER_ENTRY.finditer(k['body']):
+                markers.append(Marker(head[1], k['key'], e['vol'], e['fse'], int(e['evt'])))
+    return markers
+
+
+def markers_for(markers: list[Marker], from_ids: set[int]) -> list[Marker]:
+    """The markers a stuck replay started from: the stream's start ID is the saved marker."""
+    return [m for m in markers if m.evt_id in from_ids]
+
+
+def marker_xml(vol_uuid: str, fse_uuid: str, evt_id: int) -> str:
+    """A marker value for `defaults write` (XML keeps the ID an integer; old-style would make it a string)."""
+    return f'<dict><key>{vol_uuid}</key><array><string>{fse_uuid}</string><integer>{evt_id}</integer></array></dict>'
+
+
+def advance_and_restart(
+    pid: int,
+    markers: list[Marker],
+    evt_id: int,
+    *,
+    write,
+    terminate,
+    alive,
+    sleep,
+    timeout: float = EXIT_TIMEOUT,
+    poll: float = 0.1,
+) -> dict:
+    """Move a stuck client's markers to evt_id and restart it.
+
+    The pass in flight saves the old ID when it ends, so the markers are written before
+    SIGTERM (in case it ends between the two) and again once the process is gone.
+    """
+    for m in markers:
+        write(m, evt_id)
+    terminate(pid)
+    waited = 0.0
+    while alive(pid):
+        if waited >= timeout:
+            break
+        sleep(poll)
+        waited += poll
+    exited = waited < timeout
+    if exited:
+        for m in markers:
+            write(m, evt_id)
+    return {
+        'pid': pid,
+        'action': 'SIGTERM',
+        'exited': exited,
+        'waited_s': round(waited, 1),
+        'markers': [f'{m.domain} {m.key}: {m.evt_id:,} -> {evt_id:,}' for m in markers],
+    }
+
+
 # ── collection ────────────────────────────────────────────────────────────────
 
 
@@ -247,8 +348,8 @@ def replay_log(minutes: int) -> str:
             '--style',
             'compact',
             '--predicate',
-            'subsystem == "com.apple.cache_delete" AND '
-            '(eventMessage CONTAINS "consuming stream" OR eventMessage CONTAINS "consumeStream Time taken")',
+            'subsystem == "com.apple.cache_delete" AND (eventMessage CONTAINS "consuming stream" '
+            'OR eventMessage CONTAINS "consumeStream Time taken" OR eventMessage CONTAINS "caught VQ_")',
         ],
         timeout=600,
     )
@@ -274,22 +375,62 @@ def sample_fseventsd(pid: int | None, seconds: int) -> dict:
 # ── fix ───────────────────────────────────────────────────────────────────────
 
 
+def find_markers() -> list[Marker]:
+    """Purge markers of every preferences domain, through cfprefsd (no container file access)."""
+    return parse_marker_find(run(['defaults', 'find', 'purge_markers'], timeout=120))
+
+
+def marker_plist(domain: str) -> str | None:
+    """The file a marker lives in: the service's container prefs if sandboxed, else ~/Library/Preferences."""
+    home = os.path.expanduser('~')
+    candidates = glob.glob(f'{home}/Library/Containers/*/Data/Library/Preferences/{glob.escape(domain)}.plist')
+    candidates.append(f'{home}/Library/Preferences/{domain}.plist')
+    return next((c for c in candidates if os.path.exists(c)), None)
+
+
+def write_marker(m: Marker, evt_id: int) -> None:
+    """`defaults write` by path goes through cfprefsd, so a running owner sees the new value."""
+    path = marker_plist(m.domain)
+    subprocess.run(
+        ['defaults', 'write', path.removesuffix('.plist'), m.key, marker_xml(m.vol_uuid, m.fse_uuid, evt_id)],
+        check=True,
+        capture_output=True,
+    )
+
+
+def pid_alive(pid: int) -> bool:
+    return subprocess.run(['kill', '-0', str(pid)], capture_output=True).returncode == 0
+
+
 def fix_stuck(stuck: list[ReplayStream], fse_pid: int | None) -> list[dict]:
     me = os.environ.get('SUDO_USER') or getpass.getuser()
+    markers = [m for m in find_markers() if marker_plist(m.domain)]
+    evt_id = current_event_id()
     actions = []
     for pid in dict.fromkeys(s.pid for s in stuck):
         owner, path = proc_info(pid)
         if not path:
             actions.append({'pid': pid, 'action': 'gone'})
         elif can_auto_kill(path, owner, me):
-            os.kill(pid, signal.SIGTERM)
-            actions.append({'pid': pid, 'path': path, 'action': 'SIGTERM'})
+            own = markers_for(markers, {s.from_id for s in stuck if s.pid == pid})
+            result = advance_and_restart(
+                pid,
+                own,
+                evt_id,
+                write=write_marker,
+                terminate=lambda p: os.kill(p, signal.SIGTERM),
+                alive=pid_alive,
+                sleep=time.sleep,
+            )
+            if not own:
+                result['note'] = 'no purge marker matches its start ID: restarted only, the loop may come back'
+            actions.append({'path': path, **result})
         else:
             actions.append(
                 {'pid': pid, 'path': path, 'owner': owner, 'action': 'skipped: not a system service of yours'}
             )
     if any(a['action'] == 'SIGTERM' for a in actions):
-        time.sleep(20)  # SIGTERM lets the service finish its current pass first
+        time.sleep(20)
         for a in actions:
             a['fseventsd_cpu_after_20s'] = cpu_of(fse_pid)
     return actions
@@ -317,7 +458,8 @@ def verdict(data: dict) -> list[str]:
         )
     if data['stuck']:
         lines.append(
-            'Fix: fsevents-doctor.py --fix (SIGTERM; launchd restarts the service and it does not resume the loop)'
+            'Fix: fsevents-doctor.py --fix (moves the purge marker it replays from to the current event ID, '
+            'then restarts it; restarting alone does not help, the new process reads the same old marker)'
         )
         lines.append(
             '     A second stuck client often shows up after the first is fixed: it was queued behind it. Rerun.'
@@ -334,10 +476,19 @@ def verdict(data: dict) -> list[str]:
             f'Ended: {s["proc"]} (pid {s["pid"]}) was looping until {s["last_seen"][11:]} and that process is gone. '
             'If it starts again under a new pid it shows up as STUCK.'
         )
-    if data['disk_free_gib'] < LOW_DISK_GIB:
+    events = data['low_disk_events']
+    if events:
+        counts = Counter(e['kind'] for e in events)
+        summary = ', '.join(f'{kind} x{n}' for kind, n in counts.items())
         lines.append(
-            f'Disk: only {data["disk_free_gib"]:.1f} GiB free. Low space makes CacheDelete ask services to purge, '
-            'which is what starts these replays (likely, not proven). Free space with mac-dev-cleanup / dev-space.'
+            f'Trigger: deleted caught low-disk events in the window ({summary}; last {events[-1]["time"][11:]}). '
+            'Each one makes CacheDelete ask services to purge, and every request starts a replay. '
+            f'{data["disk_free_gib"]:.1f} GiB free now; free space with mac-dev-cleanup / dev-space.'
+        )
+    elif data['disk_free_gib'] < LOW_DISK_GIB:
+        lines.append(
+            f'Disk: only {data["disk_free_gib"]:.1f} GiB free. Below the low-disk threshold (VQ_NEARLOWDISK, '
+            '~11.8 GB on a 500 GB volume) CacheDelete asks services to purge, and every request starts a replay.'
         )
     return lines
 
@@ -348,6 +499,10 @@ def print_report(data: dict) -> None:
         f'permission checks {data["permission_checks_per_sec"]:.0f}/s  current event id {data["current_event_id"]:,}'
     )
     print(f'data volume free {data["disk_free_gib"]:.1f} GiB')
+    events = data['low_disk_events']
+    if events:
+        shown = ', '.join(f'{e["kind"]} {e["time"][11:]}' for e in events[-8:])
+        print(f'low-disk events ({len(events)}): {"... " if len(events) > 8 else ""}{shown}')
     print(f'\nCacheDelete history replays, last {data["log_minutes"]} min:')
     if not data['replay_streams']:
         print('  none')
@@ -384,13 +539,18 @@ def main() -> int:
     ap.add_argument('--log-minutes', type=int, default=60, help='how far back to read replay logs (default 60)')
     ap.add_argument('--rate-seconds', type=int, default=30, help='window for the permission-check rate (default 30)')
     ap.add_argument('--sample-seconds', type=int, default=3, help='sample length when run as root (default 3)')
-    ap.add_argument('--fix', action='store_true', help='SIGTERM stuck clients that are system services of yours')
+    ap.add_argument(
+        '--fix',
+        action='store_true',
+        help='for stuck clients that are system services of yours: advance their purge markers, then restart them',
+    )
     ap.add_argument('--json', action='store_true')
     args = ap.parse_args()
 
     pid = fseventsd_pid()
     current_id = current_event_id()
-    streams = parse_replay_log(replay_log(args.log_minutes))
+    log_text = replay_log(args.log_minutes)
+    streams = parse_replay_log(log_text)
     stuck, ended = split_alive(find_stuck(streams, current_id, datetime.now()), lambda p: proc_info(p)[1])
     shown = interesting(streams, current_id)
     data = {
@@ -399,6 +559,10 @@ def main() -> int:
         'permission_checks_per_sec': permission_check_rate(args.rate_seconds),
         'current_event_id': current_id,
         'disk_free_gib': shutil.disk_usage(DATA_VOLUME).free / 2**30,
+        'low_disk_events': [
+            {'kind': e.kind, 'time': e.time.isoformat(sep=' ', timespec='seconds')}
+            for e in parse_low_disk_events(log_text)
+        ],
         'log_minutes': args.log_minutes,
         'replay_streams': [stream_row(s, current_id) for s in shown],
         'hidden_streams': len(streams) - len(shown),
