@@ -978,6 +978,26 @@ def pick_shared_target(metadata_json: str, stub: Path) -> Path | None:
     return target
 
 
+# The cap is handed to cargo-sweep as given, so read it the way cargo-sweep does: a bare
+# number is MB, and GB/MB are decimal.
+SIZE_UNITS = {"": 10**6, "B": 1, "KB": 10**3, "MB": 10**6, "GB": 10**9, "TB": 10**12,
+              "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4}
+SIZE_RE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*")
+
+
+def parse_size(text: str) -> int:
+    match = SIZE_RE.fullmatch(text)
+    if not match or match[2] not in SIZE_UNITS:
+        raise ValueError(f"not a size: {text!r} (examples: 20GiB, 15GB, 500)")
+    return int(float(match[1]) * SIZE_UNITS[match[2]])
+
+
+def cargo_max_size(text: str) -> str:
+    """argparse type for --cargo-max-size: checked here, passed on to cargo-sweep unchanged."""
+    parse_size(text)
+    return text
+
+
 def human_bytes(size: float) -> str:
     if size < 1024:
         return f"{size:.0f} B"
@@ -1076,6 +1096,63 @@ def save_cargo_sidecar(target: Path, units: dict[str, float]) -> None:
     os.replace(tmp, CARGO_SIDECAR)
 
 
+# rustc keeps an incremental cache per workspace crate, unit kind and feature set in
+# <profile>/incremental/<crate>-<hash>/, and every checkout of a project (worktrees, exported
+# trees) gets its own. The hash is rustc's, not cargo's unit hash, so cargo-sweep cannot tell
+# which fingerprint a cache belongs to and never removes one. Worse, its --maxsize pass counts
+# them: on 2026-11-28 the target held 22 GiB of incremental caches under a 20 GiB cap, and the
+# pass deleted every dependency (each later build started from scratch) and still left the
+# target over the cap. So this step evicts incremental caches itself, before each cargo-sweep
+# pass. Losing one costs a full compile of that one crate the next time it changes.
+def incremental_dirs(target: Path) -> list[Path]:
+    """Every <profile>/incremental/<crate>/ dir, for host and --target builds."""
+    return sorted(p for pattern in ("*/incremental/*", "*/*/incremental/*") for p in target.glob(pattern) if p.is_dir())
+
+
+def walk_lstat(root: Path) -> Iterator[os.stat_result]:
+    """lstat of root and of everything under it, symlinks not followed."""
+    yield os.lstat(root)
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            yield os.lstat(os.path.join(dirpath, name))
+
+
+def incremental_last_use(crate: Path) -> float:
+    """When rustc last wrote this cache: the newest mtime in it. A crate cargo finds fresh is
+    not recompiled, so its cache is not touched; it is only needed again once the crate changes."""
+    return max(st.st_mtime for st in walk_lstat(crate))
+
+
+def apparent_size(root: Path) -> int:
+    """Bytes of the regular files under root, each hardlink counted: what cargo-sweep sums."""
+    return sum(st.st_size for st in walk_lstat(root) if stat.S_ISREG(st.st_mode))
+
+
+def stale_incremental(entries: list[tuple[str, float, int]], cutoff: float) -> list[str]:
+    """Names of the (name, last use, size) caches no build has written since cutoff."""
+    return [name for name, last, _ in entries if last < cutoff]
+
+
+def incremental_over_cap(entries: list[tuple[str, float, int]], excess: int) -> list[str]:
+    """Least recently used caches whose sizes add up to at least excess bytes."""
+    names, freed = [], 0
+    for name, _, size in sorted(entries, key=lambda e: e[1]):
+        if freed >= excess:
+            break
+        names.append(name)
+        freed += size
+    return names
+
+
+def remove_incremental(target: Path, sizes: dict[str, int], names: list[str], label: str, dry_run: bool) -> int:
+    for name in names:
+        if not dry_run:
+            shutil.rmtree(target / name)
+    cleaned = sum(sizes[n] for n in names)
+    print(f"  {label:<16} {'would clean' if dry_run else 'cleaned'} {human_bytes(cleaned)} ({len(names)} crates)")
+    return cleaned
+
+
 def lock_target(target: Path) -> list[int] | None:
     """Take every cargo build lock in the target without blocking. None if cargo holds one.
 
@@ -1103,6 +1180,19 @@ def dir_size(path: Path) -> int:
     return int(run(["du", "-sk", str(path)], timeout=300).stdout.split()[0]) * 1024
 
 
+def cargo_sweep_pass(cargo: str, stub: Path, label: str, criterion: list[str], dry_run: bool) -> int:
+    """One cargo-sweep run. Returns bytes it cleaned (or would), 0 if it failed."""
+    cmd = [cargo, "sweep", *criterion, *(["--dry-run"] if dry_run else []), str(stub)]
+    result = run(cmd, timeout=600)
+    cleaned = parse_sweep_bytes(result.stdout + result.stderr)
+    if cleaned is None:
+        tail = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["no output"]
+        print(f"  {DANGER_MARKER} {label}: cargo sweep failed: {tail[0][:200]}")
+        return 0
+    print(f"  {label:<16} {'would clean' if dry_run else 'cleaned'} {human_bytes(cleaned)}")
+    return cleaned
+
+
 def sweep_target(cargo: str, stub: Path, target: Path, keep_days: int, max_size: str, dry_run: bool) -> int:
     """Run the time sweep, then the size cap. Returns bytes cleaned (or that would be)."""
     before = dir_size(target)
@@ -1111,21 +1201,25 @@ def sweep_target(cargo: str, stub: Path, target: Path, keep_days: int, max_size:
     lastuse = plan_cargo_lastuse(target, load_cargo_sidecar(target))
     cutoff = time.time() - keep_days * 86400
     print(f"  {len(lastuse)} fingerprint units, {sum(v < cutoff for v in lastuse.values())} unused > {keep_days}d by real last use")
+    entries = [(str(d.relative_to(target)), incremental_last_use(d), apparent_size(d)) for d in incremental_dirs(target)]
+    sizes = {name: size for name, _, size in entries}
+    print(f"  {len(entries)} incremental caches, {human_bytes(sum(sizes.values()))} apparent")
     # A dry run shows cargo-sweep the real last use too, then puts the atimes back.
     originals = apply_lastuse(target, lastuse)
     total = 0
-    passes = [(f"unused > {keep_days}d", ["--time", str(keep_days)]), (f"cap {max_size}", ["--maxsize", max_size])]
     try:
-        for label, criterion in passes:
-            cmd = [cargo, "sweep", *criterion, *(["--dry-run"] if dry_run else []), str(stub)]
-            result = run(cmd, timeout=600)
-            cleaned = parse_sweep_bytes(result.stdout + result.stderr)
-            if cleaned is None:
-                tail = (result.stderr or result.stdout).strip().splitlines()[-1:] or ["no output"]
-                print(f"  {DANGER_MARKER} {label}: cargo sweep failed: {tail[0][:200]}")
-                continue
-            total += cleaned
-            print(f"  {label:<16} {'would clean' if dry_run else 'cleaned'} {human_bytes(cleaned)}")
+        stale = stale_incremental(entries, cutoff)
+        total += remove_incremental(target, sizes, stale, f"incremental > {keep_days}d", dry_run)
+        total += cargo_sweep_pass(cargo, stub, f"unused > {keep_days}d", ["--time", str(keep_days)], dry_run)
+        # In a dry run nothing is gone yet, so take off what the passes would have cleaned.
+        excess = apparent_size(target) - (total if dry_run else 0) - parse_size(max_size)
+        gone = set(stale)
+        fresh = [e for e in entries if e[0] not in gone]
+        over_cap = incremental_over_cap(fresh, excess)
+        total += remove_incremental(target, sizes, over_cap, "incremental cap", dry_run)
+        total += cargo_sweep_pass(cargo, stub, f"cap {max_size}", ["--maxsize", max_size], dry_run)
+        if dry_run and over_cap:
+            print("  (dry run: the cap pass above still counts the incremental caches; a real run measures after them)")
     finally:
         if dry_run:
             restore_atimes(originals)
@@ -2657,6 +2751,64 @@ def selftest_code_index() -> None:
         check("PEP 723 scripts by file name, with or without .py", index.scripts, {"tool.py", "runme"})
 
 
+def selftest_cargo_incremental() -> None:
+    print("\ncargo: incremental caches go before dependencies")
+    check("the cap is read as cargo-sweep reads it: GiB is binary", parse_size("12GiB"), 12 * 1024**3)
+    check("… GB is decimal", parse_size("20GB"), 20 * 10**9)
+    check("… a bare number is MB", parse_size("500"), 500 * 10**6)
+    check("… a fraction and a space are fine", parse_size("1.5 MiB"), int(1.5 * 1024**2))
+    for bad in ("", "GiB", "12 gibibytes", "-3GB"):
+        try:
+            parse_size(bad)
+            check(f"an unreadable cap {bad!r} is refused", "accepted", "ValueError")
+        except ValueError:
+            check(f"an unreadable cap {bad!r} is refused", "ValueError", "ValueError")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp)
+        now = time.time()
+        day = 86400
+        for crate in ("debug/incremental/core-1abc", "aarch64-unknown-linux-gnu/debug/incremental/app-2def"):
+            _write(target / crate / "s-h1-x" / "query-cache.bin", days=5, now=now)
+        _write(target / "debug/incremental/stray-file", days=1, now=now)
+        _write(target / "debug/deps/libcore-1abc.rlib", days=1, now=now)
+        found = [str(p.relative_to(target)) for p in incremental_dirs(target)]
+        check("crate dirs of host and --target builds are found, loose files and deps/ are not", found,
+              ["aarch64-unknown-linux-gnu/debug/incremental/app-2def", "debug/incremental/core-1abc"])
+
+        crate = target / "debug/incremental/core-1abc"
+        _write(crate / "s-h2-y" / "dep-graph.bin", days=2, now=now)
+        for p in (crate / "s-h2-y", crate / "s-h1-x", crate):
+            _aged(p, 30, now)
+        check("last use is the newest file anywhere in the crate's cache",
+              round((now - incremental_last_use(crate)) / day), 2)
+
+        _write(crate / "s-h2-y" / "a.o", b"x" * 1000)
+        os.link(crate / "s-h2-y" / "a.o", target / "debug/deps/core-1abc.a.o")
+        os.symlink(target / "debug/deps", crate / "s-h2-y" / "link")
+        check("a cache's size is apparent bytes, symlinks not followed",
+              apparent_size(crate), 1000 + 2 * len(b"x"))
+        check("the target's size counts each hardlink, as cargo-sweep does",
+              apparent_size(target), 2000 + 5 * len(b"x"))
+
+    GiB = 1024**3
+    cutoff = 1_000_000.0
+    fresh = cutoff + 100
+    entries = [("old", cutoff - 50, 3 * GiB), ("lru", fresh, 4 * GiB), ("mid", fresh + 10, 5 * GiB), ("new", fresh + 20, 6 * GiB)]
+    check("caches unused since the cutoff are stale", stale_incremental(entries, cutoff), ["old"])
+    fresh_entries = entries[1:]
+    check("a target within the cap loses no fresh cache", incremental_over_cap(fresh_entries, 0), [])
+    check("… nor one below it", incremental_over_cap(fresh_entries, -5 * GiB), [])
+    check("over the cap the least recently used caches go, until the excess is covered",
+          incremental_over_cap(fresh_entries, 6 * GiB), ["lru", "mid"])
+    # 2026-11-28 06:00: 22 GiB of incremental caches and a 20 GiB cap. cargo-sweep cannot match
+    # incremental dirs to fingerprints, so its --maxsize pass deleted every dependency and still
+    # left the target over the cap; each later build started from scratch.
+    stuck = [(f"crate-{i}", fresh + i, GiB) for i in range(22)]
+    check("REGRESSION: an incremental-heavy target gets under the cap by its incremental caches alone",
+          incremental_over_cap(stuck, (22 + 1 - 20) * GiB), ["crate-0", "crate-1", "crate-2"])
+
+
 def selftest_cargo_rearm() -> None:
     print("\ncargo: real last use (re-armed atimes)")
     with tempfile.TemporaryDirectory() as tmp:
@@ -3576,6 +3728,7 @@ def selftest() -> int:
 
     selftest_measure_real()
     selftest_code_index()
+    selftest_cargo_incremental()
     selftest_cargo_rearm()
     selftest_uv_refs()
     selftest_go()
@@ -3669,6 +3822,7 @@ def main() -> int:
     # between incremental/ and deps/ twice, so its total runs ~5% above `du`. Use GiB.
     parser.add_argument(
         "--cargo-max-size",
+        type=cargo_max_size,
         default="20GiB",
         metavar="SIZE",
         help="Then remove least recently used artifacts until the target fits SIZE, as cargo-sweep "
