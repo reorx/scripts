@@ -1,6 +1,6 @@
 ---
 name: systools
-description: "System ops toolkit for ports and macOS diagnostics. Use for: inspecting or killing what's on a port (\"what's on 3000\", \"port 8080 is taken\"); macOS health snapshots and live memory pressure — CPU temp, load, memory, swap, pageouts (\"how's my mac\", \"why is my mac slow\"); releasing leaked test resources — booted iOS simulators (plus idle simulators, old simulator logs and runtimes, old Device Support), agent-browser Chrome, the shared cargo target dir, the uv / go / pnpm / npm caches, expired codex sessions, browser code-sign clones under /var/folders (\"clean up simulators\", \"清理模拟器\", \"模拟器太占空间\", \"iOS DeviceSupport is huge\", \"清理 cargo 缓存\", \"清理 uv 缓存\", \"清理 pnpm/npm/go 缓存\", \"codex 会话太大\", \"~/.cache/uv is huge\", \"/var/folders is huge\", \"code_sign_clone\"); per-project cleanup rules, archiving to the LaCie drive and disk monitoring with dev-space (\"磁盘满了\", \"项目目录太大\", \"归档到 LaCie\", \"dev-space\"), and the 23:00 job that closes Hearthstone/Battle.net (\"关掉游戏\", \"炉石没关\"); WindowServer CPU/GPU (\"WindowServer is hot\", \"UI feels laggy\"); fseventsd CPU and the services that keep it replaying event history (\"fseventsd 占用很高\", \"fseventsd is using 150% CPU\", \"photolibraryd loop\"); keeping the Mac awake up to 24h (\"keep my mac awake\", \"防止休眠\"); the daily pmset wake/sleep schedule (\"sleep my mac at 1am\", \"自动休眠计划\"); auditing launchd + cron jobs and Background Task Management items (\"定时任务\", \"why isn't my launch agent running\"); repairing PostgreSQL that won't start under brew services (\"lock file postmaster.pid already exists\", \"数据库起不来\"); and tuning the local monitoring stack's per-process CPU alerts (\"prl_vm_app alert is noisy\", \"调 CPU 告警阈值\"). macOS-only except port management."
+description: "System ops toolkit for ports and macOS diagnostics. Use for: inspecting or killing what's on a port (\"what's on 3000\", \"port 8080 is taken\"); macOS health snapshots and live memory pressure — CPU temp, load, memory, swap, pageouts (\"how's my mac\", \"why is my mac slow\"); releasing leaked test resources — booted iOS simulators (plus idle simulators, old simulator logs and runtimes, old Device Support), agent-browser Chrome, the shared cargo target dir, the uv / go / pnpm / npm caches, expired codex sessions, browser code-sign clones under /var/folders (\"clean up simulators\", \"清理模拟器\", \"模拟器太占空间\", \"iOS DeviceSupport is huge\", \"清理 cargo 缓存\", \"清理 uv 缓存\", \"清理 pnpm/npm/go 缓存\", \"codex 会话太大\", \"~/.cache/uv is huge\", \"/var/folders is huge\", \"code_sign_clone\"); per-project cleanup rules, archiving to the LaCie drive and disk monitoring with dev-space (\"磁盘满了\", \"项目目录太大\", \"归档到 LaCie\", \"dev-space\"), and the 23:00 job that closes Hearthstone/Battle.net (\"关掉游戏\", \"炉石没关\"); WindowServer CPU/GPU (\"WindowServer is hot\", \"UI feels laggy\"); fseventsd CPU and the services that keep it replaying event history (\"fseventsd 占用很高\", \"fseventsd is using 150% CPU\", \"photolibraryd loop\"); listing and stopping the VMs that run through Virtualization.framework, such as agentc's per-session container VMs, Lima, Tart and UTM (\"what is com.apple.Virtualization.VirtualMachine\", \"Virtualization 进程跑了好几天\", \"关掉 agentc 的虚拟机\"); keeping the Mac awake up to 24h (\"keep my mac awake\", \"防止休眠\"); the daily pmset wake/sleep schedule (\"sleep my mac at 1am\", \"自动休眠计划\"); auditing launchd + cron jobs and Background Task Management items (\"定时任务\", \"why isn't my launch agent running\"); repairing PostgreSQL that won't start under brew services (\"lock file postmaster.pid already exists\", \"数据库起不来\"); and tuning the local monitoring stack's per-process CPU alerts (\"prl_vm_app alert is noisy\", \"调 CPU 告警阈值\"). macOS-only except port management."
 ---
 
 # systools
@@ -459,6 +459,36 @@ defaults find purge_markers
 - The client's side: `log show --predicate 'eventMessage CONTAINS "consuming stream"'` gives `from ID: <n>` per pass and `consumeStream Time taken: <s>`. Default-level lines are kept only a few hours on this Mac, so investigate while it is happening.
 - Why the loop starts: `log show --predicate 'processID == <client pid>'` shows `got notifications` / `enumerating directories for notification ID: ...` right after deleted's `caught VQ_...`. Then `copyPurgeMarker(...): returning PurgeMarker ... evt_id: <n>` and, at the end, `fsEventStreamCallback, eventID: <n> historyDone` followed by `setPurgeMarker` with the same `<n>`.
 - Don't reach for `sudo rm -rf /.fseventsd` + reboot. It would also make every FSEvents client (Time Machine, Spotlight, Raycast) rescan, and moving the marker is enough.
+
+## macOS Virtual Machines (Virtualization.framework)
+
+### List the running VMs, find who started each one, and stop them
+
+Every VM started through Apple's Virtualization.framework runs in its own XPC service process, `com.apple.Virtualization.VirtualMachine`. agentc's `apple-container` runtime starts one lightweight Linux VM per agent session, and Lima/colima (vz), Tart, UTM (Apple mode) and Docker Desktop do the same. In `ps` the service's parent is launchd, so you cannot see from there which program started it.
+
+```bash
+mac-vms.py                              # list: age, CPU, memory, owner + its parent chain, shared folders, disk images
+mac-vms.py --json
+mac-vms.py stop <vm-pid|owner-pid>...   # SIGTERM the owner, then the VM if it is still up after 30 s
+mac-vms.py stop --all --dry-run         # what would be sent, send nothing
+mac-vms.py stop <pid> --vm-only         # SIGTERM only that VM process (app owners, owners with several VMs)
+uv run ~/Code/scripts/skills/systools/scripts/test_mac_vms.py   # 31 tests
+```
+
+**How the owner is found:** an XPC service instance lives in its client's PID domain. `launchctl print pid/<client>` lists it under `services` with its running pid, e.g. `19669 - com.apple.Virtualization.VirtualMachine.<UUID>`. The script asks the same user's processes that started no later than the VM, closest start time first, and usually stops at the first one (~3 ms per lookup). `responsibility_get_pid_responsible_for_pid` does not help here: it returns the terminal app (iTerm2) for everything started in a shell.
+
+**Reading the output:**
+
+- `owner` shows the parent chain too, e.g. `agentc -c agy (19668) [ttys027] ← -zsh ← herdr server`, which tells you which terminal tab or herdr pane the session lives in.
+- `shares` lists the host folders the VM has open, collapsed to the topmost ones. virtiofs keeps a descriptor on every folder the guest has walked into, so the raw `lsof` list has hundreds of entries. For agentc, the one under `~/Code` is the project.
+- A `disk` marked **DELETED** was removed while the VM held it open, and its space comes back only when the VM stops. The size shown is the apparent size. On 12-02 agentc's whole image store (`~/Library/Application Support/sb.lao.agentc/`) had been deleted under a running session: the listing said 8.5 GiB, but stopping the VM freed only ~0.6 GiB, because `rootfs.ext4` is sparse.
+
+**Stopping:**
+
+- The owner gets SIGTERM first so it can shut its VM down. agentc does: on 12-02 the VM was gone within the first wait, and the zsh it ran in was left as it was.
+- If the VM is still running after `--timeout` (30 s), the VM process gets its own SIGTERM. SIGKILL is never sent: for a VM that is pulling the power cord, and a disk image may not survive it.
+- An owner that is an `.app`, or that runs several VMs, is skipped unless you pass `--vm-only`, because SIGTERM to it would quit the whole app or every VM. Other users' processes are never touched.
+- Stopping an agentc VM ends the agent session inside it (agy, claude, codex…). The conversation stays on the host under `~/.agentc/profiles/<profile>/home`.
 
 ## macOS Keep-Awake
 
