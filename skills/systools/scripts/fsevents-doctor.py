@@ -29,8 +29,9 @@ Checks:
 sends SIGTERM, and writes the markers again once the process has exited, because the
 pass in flight saves the old ID when it ends. launchd starts the service again on demand.
 Restarting alone does not help: the new process reads the same old marker. Anything
-else is only reported. The marker still does not advance by itself afterwards, so it
-falls behind again by ~100M events a day.
+else is only reported. The marker rarely advances by itself afterwards (only when a
+replay finds a removed file), so it falls behind again by 100-175M events a day,
+depending on how much the machine writes: passes are tens of seconds again in 2-3 days.
 """
 
 from __future__ import annotations
