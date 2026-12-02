@@ -361,11 +361,13 @@ age_days = 30
 # ── cw_edge ────────────────────────────────────────────────────────────────
 # Retention rules: cw_edge kb/docs/data-retention.md ("怎么监控"). Delete only, no archive rules:
 # cw_edge archives by hand to /Volumes/LaCie/cw_edge/tmp/<same path>, not to DevArchive.
-# While the VM merged schedule runs (from 2026-12-02), every rule is manual (preview with
-# `dev-space clean -n -v -p cw_edge --tier manual`) and the VM dirs are protected. Afterwards the
-# cw_edge coordinator turns the rules to daily, replaces `skip_defaults = ["*"]` with
-# ["tmp-db-copies", "idle-project-deps", "tmp-evidence-archive"] and drops tmp-build-outputs-preview
-# (the default rule then does the same, daily), and removes the VM lines from protect.
+# While the VM merged schedule runs (from 2026-12-02), every rule is manual and the whole VM task dir
+# is protected. manual only keeps the rules out of the daily and pressure runs: `--tier manual` without
+# -n still deletes. During the merged schedule run only the preview,
+# `dev-space clean -n -v -p cw_edge --tier manual`. Afterwards the cw_edge coordinator turns the rules
+# to daily, replaces `skip_defaults = ["*"]` with ["tmp-db-copies", "idle-project-deps",
+# "tmp-evidence-archive"] and drops tmp-build-outputs-preview (the default rule then does the same,
+# daily), and narrows the VM protect line to the dirs that still hold frozen evidence.
 # Defaults stay skipped: tmp-db-copies would delete *.sqlite that frozen VM evidence lists, and
 # tmp-evidence-archive archives to DevArchive, where cw_edge's links and references would not follow.
 [projects.cw_edge]
@@ -374,20 +376,10 @@ related = ["~/Code/cw_edge-wt"]
 alert_size = "30GiB"
 skip_defaults = ["*"]
 protect = [
-  # VM merged schedule: live runs and frozen evidence (the 2026-12-02 tmp-clean card's keep list, plus
-  # every dir holding FROZEN*, vm-run/, host-run/ or bind/). Re-list with find before going daily.
-  "tmp/2026-11-26-product-features/evidence/pf-c1-recover",
-  "tmp/2026-11-26-product-features/evidence/pf-f3-recover",
-  "tmp/2026-11-26-product-features/evidence/pf-c1-neg",
-  "tmp/2026-11-26-product-features/evidence/pf-f2-recovery",
-  "tmp/2026-11-26-product-features/evidence/pf-rv-neon",
-  "tmp/2026-11-26-product-features/evidence/pf-rv-red2",
-  "tmp/2026-11-26-product-features/evidence/face-rv-neon",
-  "tmp/2026-11-26-product-features/evidence/pf-b5-local",
-  "tmp/2026-11-26-product-features/evidence/pf-c1-send",
-  "tmp/2026-11-26-product-features/evidence/pf-c3b-fix2",
-  "tmp/2026-11-26-product-features/evidence/pf-h5-session",
-  "tmp/2026-11-26-product-features/c1-hl",
+  # VM merged schedule: the whole task dir. Its live runs and frozen evidence (FROZEN*, frozen*.json,
+  # *.sha256, vm-run/, host-run/, bind/) are spread over more evidence dirs than any list kept up.
+  # Before going daily, list the dirs that still hold frozen evidence with find and protect only those.
+  "tmp/2026-11-26-product-features",
   # face recognition work is still in progress
   "tmp/2026-11-30-face-recognition",
 ]
