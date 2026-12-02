@@ -359,11 +359,64 @@ paths = [".build/SparkleTools"]
 age_days = 30
 
 # ── cw_edge ────────────────────────────────────────────────────────────────
-# Cleans itself (its own session owns that); listed only so the monitor knows its size limit.
+# Retention rules: cw_edge kb/docs/data-retention.md ("怎么监控"). Delete only, no archive rules:
+# cw_edge archives by hand to /Volumes/LaCie/cw_edge/tmp/<same path>, not to DevArchive.
+# While the VM merged schedule runs (from 2026-12-02), every rule is manual (preview with
+# `dev-space clean -n -v -p cw_edge --tier manual`) and the VM dirs are protected. Afterwards the
+# cw_edge coordinator turns the rules to daily, replaces `skip_defaults = ["*"]` with
+# ["tmp-db-copies", "idle-project-deps", "tmp-evidence-archive"] and drops tmp-build-outputs-preview
+# (the default rule then does the same, daily), and removes the VM lines from protect.
+# Defaults stay skipped: tmp-db-copies would delete *.sqlite that frozen VM evidence lists, and
+# tmp-evidence-archive archives to DevArchive, where cw_edge's links and references would not follow.
 [projects.cw_edge]
 root = "~/Code/cw_edge"
-alert_size = "8GiB"
+related = ["~/Code/cw_edge-wt"]
+alert_size = "30GiB"
 skip_defaults = ["*"]
+protect = [
+  # VM merged schedule: live runs and frozen evidence (the 2026-12-02 tmp-clean card's keep list, plus
+  # every dir holding FROZEN*, vm-run/, host-run/ or bind/). Re-list with find before going daily.
+  "tmp/2026-11-26-product-features/evidence/pf-c1-recover",
+  "tmp/2026-11-26-product-features/evidence/pf-f3-recover",
+  "tmp/2026-11-26-product-features/evidence/pf-c1-neg",
+  "tmp/2026-11-26-product-features/evidence/pf-f2-recovery",
+  "tmp/2026-11-26-product-features/evidence/pf-rv-neon",
+  "tmp/2026-11-26-product-features/evidence/pf-rv-red2",
+  "tmp/2026-11-26-product-features/evidence/face-rv-neon",
+  "tmp/2026-11-26-product-features/evidence/pf-b5-local",
+  "tmp/2026-11-26-product-features/evidence/pf-c1-send",
+  "tmp/2026-11-26-product-features/evidence/pf-c3b-fix2",
+  "tmp/2026-11-26-product-features/evidence/pf-h5-session",
+  "tmp/2026-11-26-product-features/c1-hl",
+  # face recognition work is still in progress
+  "tmp/2026-11-30-face-recognition",
+]
+
+[[projects.cw_edge.rules]]
+id = "pytest-basetemps"
+why = "runs/<label>/pytest: --basetemp of boxapp deploy test runs, 11-24 MiB per heavy cell (one executor left ~16 GiB in 17 h on 2026-12-01). The verdict stays in pytest.log and cells.txt beside it."
+action = "delete"
+when = "manual"
+paths = ["tmp/**/runs/*/pytest"]
+age_days = 3
+pressure_age_days = 1
+
+[[projects.cw_edge.rules]]
+id = "core-incremental"
+why = "rustc incremental caches under core/target (3.3 GiB in the main checkout on 2026-12-02), rebuilt by the next debug build."
+action = "delete"
+when = "manual"
+paths = ["core/target/*/incremental", "core/target/*/*/incremental"]
+age_days = 7
+
+[[projects.cw_edge.rules]]
+id = "tmp-build-outputs-preview"
+why = "Same paths and ages as the tmp-build-outputs default (build trees in tmp/: worktree and copied-tree target, .venv, node_modules), manual while the defaults are skipped."
+action = "delete"
+when = "manual"
+paths = ["tmp/**/DerivedData", "tmp/**/.build", "tmp/**/node_modules", "tmp/**/.venv", "tmp/**/target"]
+age_days = 7
+pressure_age_days = 3
 
 # ── Monitoring ─────────────────────────────────────────────────────────────
 [watch]
