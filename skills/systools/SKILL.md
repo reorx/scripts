@@ -1,11 +1,34 @@
 ---
 name: systools
-description: "System ops toolkit for ports and macOS diagnostics. Use for: inspecting or killing what's on a port (\"what's on 3000\", \"port 8080 is taken\"); macOS health snapshots and live memory pressure — CPU temp, load, memory, swap, pageouts (\"how's my mac\", \"why is my mac slow\"); releasing leaked test resources — booted iOS simulators (plus idle simulators, old simulator logs and runtimes, old Device Support), agent-browser Chrome, the shared cargo target dir, the uv / go / pnpm / npm caches, expired codex sessions, browser code-sign clones under /var/folders (\"clean up simulators\", \"清理模拟器\", \"模拟器太占空间\", \"iOS DeviceSupport is huge\", \"清理 cargo 缓存\", \"清理 uv 缓存\", \"清理 pnpm/npm/go 缓存\", \"codex 会话太大\", \"~/.cache/uv is huge\", \"/var/folders is huge\", \"code_sign_clone\"); per-project cleanup rules, archiving to the LaCie drive and disk monitoring with dev-space (\"磁盘满了\", \"项目目录太大\", \"归档到 LaCie\", \"dev-space\"), and the 23:00 job that closes Hearthstone/Battle.net (\"关掉游戏\", \"炉石没关\"); WindowServer CPU/GPU (\"WindowServer is hot\", \"UI feels laggy\"); fseventsd CPU and the services that keep it replaying event history (\"fseventsd 占用很高\", \"fseventsd is using 150% CPU\", \"photolibraryd loop\"); listing and stopping the VMs that run through Virtualization.framework, such as agentc's per-session container VMs, Lima, Tart and UTM (\"what is com.apple.Virtualization.VirtualMachine\", \"Virtualization 进程跑了好几天\", \"关掉 agentc 的虚拟机\"); keeping the Mac awake up to 24h (\"keep my mac awake\", \"防止休眠\"); the daily pmset wake/sleep schedule (\"sleep my mac at 1am\", \"自动休眠计划\"); auditing launchd + cron jobs and Background Task Management items (\"定时任务\", \"why isn't my launch agent running\"); repairing PostgreSQL that won't start under brew services (\"lock file postmaster.pid already exists\", \"数据库起不来\"); and tuning the local monitoring stack's per-process CPU alerts (\"prl_vm_app alert is noisy\", \"调 CPU 告警阈值\"). macOS-only except port management."
+description: >-
+  Use before changing macOS system settings (系统改动, 调整系统设置) or investigating problems that may come from a previous system change. Check existing adjustments with the tweak manager, use it to change registered settings, and register new settings that should remain discoverable and reversible.
+  Also use for inspecting or freeing ports, macOS health (CPU, memory pressure, swap), dev resource cleanup (iOS simulators, agent-browser, Device Support, cargo/uv/go/pnpm/npm caches, Codex sessions, code_sign_clone), low disk space and LaCie archives via dev-space, and closing Hearthstone/Battle.net.
+  Diagnose WindowServer CPU/GPU, fseventsd replay and photolibraryd loops, Virtualization.framework VMs, keeping the Mac awake, pmset wake/sleep schedules, launchd/cron jobs and Background Task Management, brew PostgreSQL startup, and per-process CPU alerts. macOS only except port management.
 ---
 
 # systools
 
 A collection of tools and best practices for common system operations during local development and debugging.
+
+## macOS System Adjustments
+
+Before changing system settings, run `mac-tweaks.py status` to check which adjustments are already in place. Start there when debugging a problem that may be related to an earlier change. Use `mac-tweaks.py` for all changes to registered tweaks. When a requested setting should be managed as a lasting, reversible adjustment, add it to the script's `TWEAKS` registry with its allowed values and functions to read and apply them. Reuse the `LaunchAgents` backend for switches on user LaunchAgents. Record the effect and trade-offs here so the next agent knows what the setting does.
+
+```bash
+<skill-path>/scripts/mac-tweaks.py list                         # available adjustments and values
+<skill-path>/scripts/mac-tweaks.py status                       # live state and recorded intent
+<skill-path>/scripts/mac-tweaks.py status photos-analysis --json
+<skill-path>/scripts/mac-tweaks.py set photos-analysis off    # disable background analysis
+<skill-path>/scripts/mac-tweaks.py set photos-analysis on     # re-enable background analysis
+```
+
+The script owns `~/.local/state/systools/tweaks.json`. Use the script to read or update it. `status` reads macOS live and shows each component alongside the most recent requested value and verification time. `unmanaged` means there is no saved request, `drift` means a previously verified value has changed, and `pending` means the last request has yet to be verified. A launchctl failure can leave the two services in a `mixed` state. Read `status`, then repeat the intended `set` if appropriate. The script verifies each change and leaves any reapplication to an explicit `set`.
+
+### Photos library background analysis
+
+`photos-analysis` switches `com.apple.mediaanalysisd` and `com.apple.photoanalysisd` in `gui/<uid>`. Run it as the logged-in user. `off` disables future loading of the agents. Already-running processes may continue until they exit or the user logs out. `on` allows launchd to load the agents again on demand or at the next login.
+
+Disabling these agents can reduce background `photolibraryd` launches and the resulting FSEvents history replays. Opening Photos or picking photos in another app can still start `photolibraryd`. Face recognition, Memories, and analysis-based search in Photos can stop updating. A macOS update may reset the overrides, so read `status` after updating.
 
 ## Port Management
 
@@ -414,6 +437,8 @@ uv run <skill-path>/scripts/test_window_server_doctor.py
 ### Find out why fseventsd is burning CPU, and stop it
 
 **Script:** `scripts/fsevents-doctor.py` (linked as `fsevents-doctor.py` in `~/.local/bin`)
+
+If `photolibraryd` is involved, check `mac-tweaks.py status photos-analysis` for the background analysis setting before interpreting how often it starts.
 
 fseventsd's CPU almost never comes from files being written. A client makes it do the work, usually by asking for a replay of event history. The case behind this script (2026-11-30 and again 12-01, macOS 26): when free space dropped below the volume's low-disk threshold, CacheDelete kept asking services to enumerate removed files (`_CacheDeleteEnumerateRemovedFiles`). Each service does that by replaying FSEvents history from its saved **purge marker** (an event ID in its preferences, key `*.purge_markers`). A replay that finds no removed file saves the same ID back, so photolibraryd's marker stayed ~700M events behind, and WallpaperAerialsExtension's stayed ~600M behind. Every request made fseventsd decompress and scan its gz history logs for ~108 s, and requests came back to back for hours at 80–157% CPU.
 
