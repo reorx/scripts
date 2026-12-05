@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# pim — launch Pi with a model alias and optional thinking level.
+#   pim sonnet            default effort of that alias
+#   pim opus xhigh        override effort
+#   pim sol high -c       anything after is passed to pi
+#   pim -l                list supported aliases (also --list)
+# PIM_DRY_RUN=1 prints the command instead of running it.
+set -euo pipefail
+
+# alias  provider/model                    default effort
+ALIASES="
+sonnet  anthropic/claude-sonnet-5-5  xhigh
+opus    anthropic/claude-opus-5-5    high
+sol     openai/gpt-6.2-sol           high
+astra   openai/gpt-6.2-astra         medium
+"
+LEVELS="off minimal low medium high xhigh max"
+
+list_aliases() {
+    echo "$ALIASES" | awk 'NF { printf "%-8s %-36s (default %s)\n", $1, $2, $3 }'
+}
+
+usage() {
+    echo "Usage: pim <alias> [effort] [pi args...]" >&2
+    echo "       pim -l | --list" >&2
+    echo "  aliases:" >&2
+    list_aliases | sed 's/^/    /' >&2
+    echo "  effort: $LEVELS" >&2
+    exit 1
+}
+
+[[ $# -ge 1 ]] || usage
+if [[ "$1" == -l || "$1" == --list ]]; then
+    list_aliases
+    exit 0
+fi
+name="$1"; shift
+
+line="$(echo "$ALIASES" | awk -v n="$name" '$1 == n { print; exit }')"
+if [[ -z "$line" ]]; then
+    echo "pim: unknown alias '$name'" >&2
+    usage
+fi
+read -r _ model effort <<<"$line"
+
+if [[ $# -ge 1 && " $LEVELS " == *" $1 "* ]]; then
+    effort="$1"; shift
+fi
+
+cmd=(pi --model "$model" --thinking "$effort" "$@")
+if [[ -n "${PIM_DRY_RUN:-}" ]]; then
+    printf '%q ' "${cmd[@]}"; echo
+    exit 0
+fi
+exec "${cmd[@]}"
