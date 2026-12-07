@@ -140,6 +140,78 @@ expect "text output labels used percent and tokens" "context_used_percent: 2%|co
     "$(env -u CODEX_SESSION_ID -u CODEX_THREAD_ID CLAUDE_CONFIG_DIR="$work/cc" \
         CLAUDE_CODE_SESSION_ID="$session_id" "$script" | grep '^context_used' | paste -sd'|' -)"
 
+# --- Antigravity CLI (agy) ---
+
+agy_id=24f0b32b-f5ad-4a5b-9331-e949034d2803
+
+# Usage: write_agy DATA_DIR < JSONL; the transcript agy writes per conversation.
+write_agy() {
+    local logs="$1/brain/$agy_id/.system_generated/logs"
+    mkdir -p "$logs"
+    cat > "$logs/transcript.jsonl"
+}
+
+# Usage: inspect_agy DATA_DIR [ENV=VALUE...] -- [SCRIPT ARGS...]; prints JSON.
+inspect_agy() {
+    local data_dir=$1 envs=()
+    shift
+    while (( $# )) && [[ "$1" != -- ]]; do envs+=("$1"); shift; done
+    (( $# )) && shift
+    env -u CODEX_SESSION_ID -u CODEX_THREAD_ID -u CLAUDE_CODE_SESSION_ID \
+        ANTIGRAVITY_APP_DATA_DIR="$data_dir" ANTIGRAVITY_CONVERSATION_ID="$agy_id" \
+        ${envs[@]+"${envs[@]}"} "$script" --json ${@+"$@"}
+}
+
+# Context = input_tokens (uncached) + cache_read_tokens of the latest response: 2519 + 24047.
+write_agy "$work/agy" <<'JSONL'
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hi"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":21507,"cache_read_tokens":0,"output_tokens":352,"tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","content":"a.txt"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":2519,"cache_read_tokens":24047,"output_tokens":685,"content":"done"}
+JSONL
+expect "agy is detected from ANTIGRAVITY_CONVERSATION_ID" "agy $agy_id" \
+    "$(inspect_agy "$work/agy" | jq -r '"\(.agent) \(.session_id)"')"
+# agy's /context showed 34.2k/1.0M as 3.3%: the window is 1048576, not 1000000.
+expect "agy context from the latest response, gemini-4-neon window" "gemini-4-neon 26566 1048576 3 model-default" \
+    "$(inspect_agy "$work/agy" | jq -r "$fields")"
+expect "agy effort is the model suffix" "high" "$(inspect_agy "$work/agy" | jq -r '.thinking_effort')"
+expect "agy --context-window overrides the built-in window" "gemini-4-neon 26566 100000 27 override" \
+    "$(inspect_agy "$work/agy" -- --context-window 100000 | jq -r "$fields")"
+
+write_agy "$work/agy-unknown" <<'JSONL'
+{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-3.8-flash-low","input_tokens":1000,"cache_read_tokens":2000,"output_tokens":5}
+JSONL
+expect "agy unknown model: no window, no guess" "gemini-3.8-flash 3000 null null unknown" \
+    "$(inspect_agy "$work/agy-unknown" | jq -r "$fields")"
+expect "agy unknown model still splits the effort" "low" \
+    "$(inspect_agy "$work/agy-unknown" | jq -r '.thinking_effort')"
+
+# A CHECKPOINT is a compaction; its usage is the summarizing call's, not the new context.
+write_agy "$work/agy-compacted" <<'JSONL'
+{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":37239,"cache_read_tokens":482826,"output_tokens":10}
+{"step_index":1,"source":"SYSTEM","type":"CHECKPOINT","input_tokens":37239,"cache_read_tokens":482826,"output_tokens":9947,"content":"summary"}
+{"step_index":2,"source":"MODEL","type":"GENERIC","content":"abc"}
+JSONL
+expect "agy CHECKPOINT resets usage; bytes restart from the summary" "null 10 bytes" \
+    "$(inspect_agy "$work/agy-compacted" | jq -r '"\(.context_used_tokens) \(.context_bytes) \(.assessment_basis)"')"
+printf '%s\n' '{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":30424,"cache_read_tokens":0,"output_tokens":642}' \
+    >> "$work/agy-compacted/brain/$agy_id/.system_generated/logs/transcript.jsonl"
+expect "agy response after CHECKPOINT is the new context" "gemini-4-neon 30424 1048576 3 model-default" \
+    "$(inspect_agy "$work/agy-compacted" | jq -r "$fields")"
+
+expect "agy without a transcript is unknown" "null null unavailable" \
+    "$(inspect_agy "$work/agy-missing" | jq -r '"\(.context_used_tokens) \(.context_used_percent) \(.assessment_basis)"')"
+
+# agy started from a Claude Code shell inherits CLAUDE_CODE_SESSION_ID.
+set +e
+env -u CODEX_SESSION_ID -u CODEX_THREAD_ID ANTIGRAVITY_CONVERSATION_ID="$agy_id" \
+    CLAUDE_CODE_SESSION_ID="$session_id" "$script" --json >/dev/null 2>&1
+status=$?
+set -e
+expect "agy and claude both detected need --agent" "2" "$status"
+expect "--agent agy picks agy when both are detected" "agy" \
+    "$(inspect_agy "$work/agy" CLAUDE_CODE_SESSION_ID="$session_id" -- --agent agy | jq -r '.agent')"
+
 if (( failures )); then
     echo "$failures test(s) failed"
     exit 1

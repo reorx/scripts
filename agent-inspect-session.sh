@@ -7,7 +7,7 @@ set -euo pipefail
 
 usage() {
     cat <<'HELP'
-Usage: agent-inspect-session.sh [--json] [--agent codex|claude]
+Usage: agent-inspect-session.sh [--json] [--agent codex|claude|agy]
                                 [--context-window TOKENS]
 
 Print agent, session_id, model, thinking_effort and context_used_percent.
@@ -17,15 +17,20 @@ no statusline integration, persistent cache, background work or network requests
 Codex model and thinking_effort come from the latest turn_context record.
 Claude model comes from the latest real response in the transcript.
 Claude transcripts do not reliably record effort; report unknown.
+agy (Antigravity CLI) records the model with its effort as a suffix
+(gemini-4-neon-high); the suffix is reported as thinking_effort.
 Missing model/effort is unknown (JSON null); global defaults are not inferred.
 
 Session detection:
   Codex:  CODEX_SESSION_ID, then CODEX_THREAD_ID
   Claude: CLAUDE_CODE_SESSION_ID
-  If both agents are detected, select one with --agent.
+  agy:    ANTIGRAVITY_CONVERSATION_ID
+  If more than one agent is detected (an agent started from another agent's
+  shell inherits its ID), select one with --agent.
 
-Data directories: CODEX_HOME (default ~/.codex) and CLAUDE_CONFIG_DIR
-(default ~/.claude). Only the matching session transcript is inspected.
+Data directories: CODEX_HOME (default ~/.codex), CLAUDE_CONFIG_DIR
+(default ~/.claude) and ANTIGRAVITY_APP_DATA_DIR (default
+~/.gemini/antigravity-cli). Only the matching session transcript is inspected.
 
 Codex matches its native status line: subtract the fixed 12000-token baseline
 from usage and window, round remaining percent, then subtract it from 100.
@@ -43,6 +48,11 @@ Catalog windows are model maximums: a model that needs the 1M beta may run
 with 200k. Model defaults are estimates: provider overrides may differ.
 Use --context-window to supply the effective window for those configurations
 or for an unrecognized model. JSON includes context_source for this reason.
+
+agy uses the latest PLANNER_RESPONSE input_tokens (uncached) + cache_read_tokens.
+Its transcript records no window, so known models come from a built-in table
+(gemini-4-neon: 1048576, as agy's /context reports); others are unknown unless
+--context-window is given. A CHECKPOINT record is a compaction: usage restarts.
 
 Percent is rounded to the nearest integer, clamped to 0..100. It reflects
 the last recorded response, not pending tool results or the live /context
@@ -115,6 +125,7 @@ main() {
     local agent='' session_id='' window='' json=false transcript='' catalog='{}' result
     local codex_id=${CODEX_SESSION_ID:-${CODEX_THREAD_ID:-}}
     local claude_id=${CLAUDE_CODE_SESSION_ID:-}
+    local agy_id=${ANTIGRAVITY_CONVERSATION_ID:-} detected=()
     while (( $# )); do
         case "$1" in
             --help|-h) usage; return 0 ;;
@@ -135,25 +146,32 @@ main() {
         echo 'jq is required (macOS: brew install jq).' >&2; return 1
     fi
     if [[ -z "$agent" ]]; then
-        if [[ -n "$codex_id" && -n "$claude_id" ]]; then
-            echo 'Both agents detected; use --agent codex|claude.' >&2; return 2
-        elif [[ -n "$codex_id" ]]; then agent=codex
-        elif [[ -n "$claude_id" ]]; then agent=claude
-        else
-            echo 'No session ID: set CODEX_SESSION_ID or CLAUDE_CODE_SESSION_ID.' >&2
+        [[ -n "$codex_id" ]] && detected+=(codex)
+        [[ -n "$claude_id" ]] && detected+=(claude)
+        [[ -n "$agy_id" ]] && detected+=(agy)
+        if (( ${#detected[@]} > 1 )); then
+            printf 'Several agents detected (%s); use --agent.\n' "${detected[*]}" >&2; return 2
+        elif (( ${#detected[@]} == 0 )); then
+            echo 'No session ID: set CODEX_SESSION_ID, CLAUDE_CODE_SESSION_ID or ANTIGRAVITY_CONVERSATION_ID.' >&2
             return 1
         fi
+        agent=${detected[0]}
     fi
     case "$agent" in
         codex) session_id=$codex_id ;;
         claude) session_id=$claude_id ;;
-        *) echo '--agent must be codex or claude.' >&2; return 2 ;;
+        agy) session_id=$agy_id ;;
+        *) echo '--agent must be codex, claude or agy.' >&2; return 2 ;;
     esac
     if [[ ! "$session_id" =~ ^[a-zA-Z0-9_-]+$ ]]; then
         echo 'Session ID is missing or contains unsupported characters.' >&2; return 2
     fi
     if [[ "$agent" == codex ]]; then
         find_transcript "${CODEX_HOME:-$HOME/.codex}/sessions" "*-${session_id}.jsonl"
+    elif [[ "$agent" == agy ]]; then
+        # agy keeps one transcript per conversation at a fixed path.
+        transcript="${ANTIGRAVITY_APP_DATA_DIR:-$HOME/.gemini/antigravity-cli}/brain/$session_id/.system_generated/logs/transcript.jsonl"
+        [[ -f "$transcript" ]] || transcript=''
     else
         find_transcript "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" "${session_id}.jsonl"
         catalog=$(claude_catalog)
@@ -190,6 +208,13 @@ main() {
                         else $e.message | text_bytes end)
                 elif $e.type == "response_item" then .bytes += ($e.payload | text_bytes)
                 else . end
+            elif $agent == "agy" then
+                # content (prompt, tool output, reply), thinking and tool calls; media is skipped.
+                ([($e.content | strings | utf8bytelength), ($e.thinking | strings | utf8bytelength),
+                  ($e.tool_calls | arrays | tojson | utf8bytelength)] | add) as $b |
+                if $e.type == "CHECKPOINT" then .bytes = $b
+                elif $b != null then .bytes += $b
+                else . end
             else
                 if $e.type == "system" and $e.subtype == "compact_boundary" then .bytes = null
                 elif ($e.type == "user" or $e.type == "assistant")
@@ -205,6 +230,15 @@ main() {
                      and $e.payload.info != null then
                     .usage = $e.payload.info.last_token_usage.total_tokens |
                     .window = $e.payload.info.model_context_window
+                else . end
+            elif $agent == "agy" then
+                # A CHECKPOINT carries the summarizing call usage, not the new context.
+                if $e.type == "CHECKPOINT" then .usage = null
+                elif $e.type == "PLANNER_RESPONSE" then
+                    if ($e.input_tokens | nonnegative) then
+                        .usage = $e.input_tokens + ($e.cache_read_tokens // 0)
+                    else . end |
+                    if ($e.model | type) == "string" and $e.model != "" then .model = $e.model else . end
                 else . end
             else
                 if $e.type == "system" and $e.subtype == "compact_boundary" then
@@ -224,6 +258,11 @@ main() {
         if $override != "" then
             .window = ($override | tonumber) | .source = "override"
         elif $agent == "codex" then .source = "session"
+        elif $agent == "agy" then
+            # Windows agy reports in /context; the transcript records none.
+            ({"gemini-4-neon": 1048576}[(.model // "") | sub("-(minimal|low|medium|high|xhigh|max)$"; "")]) as $w |
+            if $w != null then .window = $w | .source = "model-default"
+            else .window = null | .source = "unknown" end
         else
             (.model // "") as $model |
             [(.models // {} | to_entries[]) |
@@ -244,6 +283,11 @@ main() {
                and (.source == "catalog" or .source == "model-1m") and .window > 200000
             then .window = 200000 else . end
         end |
+        # agy names the model with its effort: gemini-4-neon-high.
+        if $agent == "agy" and ((.model // "") | test("-(minimal|low|medium|high|xhigh|max)$")) then
+            (.model | capture("^(?<m>.*)-(?<e>minimal|low|medium|high|xhigh|max)$")) as $c |
+            .model = $c.m | .thinking_effort = $c.e
+        else . end |
         {agent: $agent, session_id: $id, model: .model, thinking_effort: .thinking_effort,
          context_used_percent: (if (.usage | nonnegative) and (.window | positive)
              then if $agent == "codex" then
