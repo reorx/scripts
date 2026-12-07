@@ -17,8 +17,8 @@ no statusline integration, persistent cache, background work or network requests
 Codex model and thinking_effort come from the latest turn_context record.
 Claude model comes from the latest real response in the transcript.
 Claude transcripts do not reliably record effort; report unknown.
-agy (Antigravity CLI) records the model with its effort as a suffix
-(gemini-4-neon-high); the suffix is reported as thinking_effort.
+agy (Antigravity CLI) model comes from the latest response, exactly as recorded
+(gemini-4-neon-high); agy records no separate effort, so it is unknown.
 Missing model/effort is unknown (JSON null); global defaults are not inferred.
 
 Session detection:
@@ -259,7 +259,8 @@ main() {
             .window = ($override | tonumber) | .source = "override"
         elif $agent == "codex" then .source = "session"
         elif $agent == "agy" then
-            # Windows agy reports in /context; the transcript records none.
+            # Windows agy reports in /context; the transcript records none. Every
+            # effort variant (gemini-4-neon-high, -xhigh, ...) shares one window.
             ({"gemini-4-neon": 1048576}[(.model // "") | sub("-(minimal|low|medium|high|xhigh|max)$"; "")]) as $w |
             if $w != null then .window = $w | .source = "model-default"
             else .window = null | .source = "unknown" end
@@ -283,11 +284,6 @@ main() {
                and (.source == "catalog" or .source == "model-1m") and .window > 200000
             then .window = 200000 else . end
         end |
-        # agy names the model with its effort: gemini-4-neon-high.
-        if $agent == "agy" and ((.model // "") | test("-(minimal|low|medium|high|xhigh|max)$")) then
-            (.model | capture("^(?<m>.*)-(?<e>minimal|low|medium|high|xhigh|max)$")) as $c |
-            .model = $c.m | .thinking_effort = $c.e
-        else . end |
         {agent: $agent, session_id: $id, model: .model, thinking_effort: .thinking_effort,
          context_used_percent: (if (.usage | nonnegative) and (.window | positive)
              then if $agent == "codex" then

@@ -172,19 +172,19 @@ JSONL
 expect "agy is detected from ANTIGRAVITY_CONVERSATION_ID" "agy $agy_id" \
     "$(inspect_agy "$work/agy" | jq -r '"\(.agent) \(.session_id)"')"
 # agy's /context showed 34.2k/1.0M as 3.3%: the window is 1048576, not 1000000.
-expect "agy context from the latest response, gemini-4-neon window" "gemini-4-neon 26566 1048576 3 model-default" \
+expect "agy context from the latest response, gemini-4-neon window" "gemini-4-neon-high 26566 1048576 3 model-default" \
     "$(inspect_agy "$work/agy" | jq -r "$fields")"
-expect "agy effort is the model suffix" "high" "$(inspect_agy "$work/agy" | jq -r '.thinking_effort')"
-expect "agy --context-window overrides the built-in window" "gemini-4-neon 26566 100000 27 override" \
+# The model is reported exactly as recorded; the -high suffix is not split off into an effort.
+expect "agy effort is not inferred from the model name" "gemini-4-neon-high null" \
+    "$(inspect_agy "$work/agy" | jq -r '"\(.model) \(.thinking_effort)"')"
+expect "agy --context-window overrides the built-in window" "gemini-4-neon-high 26566 100000 27 override" \
     "$(inspect_agy "$work/agy" -- --context-window 100000 | jq -r "$fields")"
 
 write_agy "$work/agy-unknown" <<'JSONL'
 {"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-3.8-flash-low","input_tokens":1000,"cache_read_tokens":2000,"output_tokens":5}
 JSONL
-expect "agy unknown model: no window, no guess" "gemini-3.8-flash 3000 null null unknown" \
+expect "agy unknown model: no window, no guess" "gemini-3.8-flash-low 3000 null null unknown" \
     "$(inspect_agy "$work/agy-unknown" | jq -r "$fields")"
-expect "agy unknown model still splits the effort" "low" \
-    "$(inspect_agy "$work/agy-unknown" | jq -r '.thinking_effort')"
 
 # A CHECKPOINT is a compaction; its usage is the summarizing call's, not the new context.
 write_agy "$work/agy-compacted" <<'JSONL'
@@ -194,9 +194,10 @@ write_agy "$work/agy-compacted" <<'JSONL'
 JSONL
 expect "agy CHECKPOINT resets usage; bytes restart from the summary" "null 10 bytes" \
     "$(inspect_agy "$work/agy-compacted" | jq -r '"\(.context_used_tokens) \(.context_bytes) \(.assessment_basis)"')"
-printf '%s\n' '{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","input_tokens":30424,"cache_read_tokens":0,"output_tokens":642}' \
+# Every effort variant of gemini-4-neon shares its window.
+printf '%s\n' '{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-xhigh","input_tokens":30424,"cache_read_tokens":0,"output_tokens":642}' \
     >> "$work/agy-compacted/brain/$agy_id/.system_generated/logs/transcript.jsonl"
-expect "agy response after CHECKPOINT is the new context" "gemini-4-neon 30424 1048576 3 model-default" \
+expect "agy response after CHECKPOINT is the new context" "gemini-4-neon-xhigh 30424 1048576 3 model-default" \
     "$(inspect_agy "$work/agy-compacted" | jq -r "$fields")"
 
 expect "agy without a transcript is unknown" "null null unavailable" \
