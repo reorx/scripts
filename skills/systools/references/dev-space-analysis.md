@@ -55,6 +55,8 @@ pressure_age_days = 3   # optional, replaces age_days under disk pressure
 keep_newest = 0         # never touch the N newest matches
 idle_days = 0           # only when the git worktree had no commit/change for N days
 companions = []         # suffixes handled with each match, e.g. [".sha256"]
+pack = "copy"          # archive only: "tar" packs a dir that holds symlinks, .git, .app or odd names into one
+                        # .dev-space.tar.gz on the drive (restore unpacks it); secrets inside still refuse
 # sqlite-backup: source = "<db path>", keep_daily = 7, keep_weekly = 8
 ```
 

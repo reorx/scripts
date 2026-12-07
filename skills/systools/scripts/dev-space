@@ -36,9 +36,11 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import tomllib
@@ -61,8 +63,10 @@ SETTINGS_KEYS = {"code_root", "archive_root", "state_dir", "pressure_free", "def
 PROJECT_KEYS = {"root", "related", "alert_size", "skip_defaults", "protect", "rules"}
 RULE_KEYS = {
     "id", "why", "action", "when", "paths", "exclude", "age_days", "pressure_age_days", "keep_newest",
-    "idle_days", "pressure_idle_days", "companions", "source", "keep_daily", "keep_weekly",
+    "idle_days", "pressure_idle_days", "companions", "source", "keep_daily", "keep_weekly", "pack",
 }
+PACKS = ("copy", "tar")
+TAR_SUFFIX = ".dev-space.tar.gz"
 WATCH_KEYS = {
     "free_warn", "free_critical", "default_alert_size", "growth_alert", "realert_days", "backup_stale_days",
     "agent_cooldown_days", "agent_max_per_run", "agent_timeout_minutes", "caches",
@@ -119,6 +123,7 @@ class Rule:
     source: str | None = None
     keep_daily: int = 7
     keep_weekly: int = 8
+    pack: str = "copy"
     is_default: bool = False
 
     def age_for(self, tier: str) -> float:
@@ -201,6 +206,10 @@ def _parse_rule(raw: dict, where: str, is_default: bool) -> Rule:
         raise ConfigError(f"{where}: unknown action {rule.action!r} (one of {', '.join(ACTIONS)})")
     if rule.when not in WHENS:
         raise ConfigError(f"{where}: unknown when {rule.when!r} (one of {', '.join(WHENS)})")
+    if rule.pack not in PACKS:
+        raise ConfigError(f"{where}: unknown pack {rule.pack!r} (one of {', '.join(PACKS)})")
+    if rule.pack != "copy" and rule.action != "archive":
+        raise ConfigError(f"{where}: pack only applies to archive rules")
     if rule.action == "sqlite-backup" and not rule.source:
         raise ConfigError(f"{where}: sqlite-backup needs source")
     if rule.action != "sqlite-backup" and not rule.paths:
@@ -659,18 +668,19 @@ def archive_available(root: Path) -> bool:
     return Path(root).is_dir()
 
 
-def exfat_problem(unit: Path) -> str | None:
-    """Why unit cannot go to an exFAT archive, or None."""
+def exfat_problem(unit: Path, packed: bool = False) -> str | None:
+    """Why unit cannot go to an exFAT archive, or None. A packed (tar) unit lands on exFAT as one
+    file, so symlinks, .git, .app bundles and odd names inside it are fine; secrets are not."""
     for full, st in iter_tree(unit):
         rel = os.path.relpath(full, unit.parent)
         name = os.path.basename(full)
-        if os.path.islink(full):
+        if not packed and os.path.islink(full):
             return f"not exFAT-safe: contains symlink {rel}"
-        if name == ".git":
+        if not packed and name == ".git":
             return f"not exFAT-safe: contains .git ({rel})"
-        if name.endswith(".app") and os.path.isdir(full):
+        if not packed and name.endswith(".app") and os.path.isdir(full):
             return f"not exFAT-safe: contains .app bundle {rel}"
-        if EXFAT_BAD_CHARS & set(name):
+        if not packed and EXFAT_BAD_CHARS & set(name):
             return f"not exFAT-safe: name {rel}"
         if name not in SECRET_OK and (
             name in SECRET_NAMES or name.startswith(".env.") or name.endswith(SECRET_SUFFIXES) or name.lower().startswith("credentials")
@@ -731,12 +741,75 @@ def _copy_one(src: str, dest: str) -> str:
     return h.hexdigest()
 
 
-def archive_dest(cfg: Config, project: str, unit: Path) -> Path:
+def archive_dest(cfg: Config, project: str, unit: Path, pack: str = "copy") -> Path:
     try:
         rel = unit.relative_to(cfg.home)
     except ValueError:
         rel = Path(*unit.parts[1:])
-    return cfg.settings.archive_root / project / rel
+    dest = cfg.settings.archive_root / project / rel
+    return dest.with_name(dest.name + TAR_SUFFIX) if pack == "tar" else dest
+
+
+def _tar_expected(src: Path) -> dict[str, tuple]:
+    """What a tar of src must hold: relpath (src's name first) -> (kind, detail)."""
+    expected: dict[str, tuple] = {src.name: ("d",)}
+    for dirpath, dirs, names in os.walk(src):
+        for name in dirs + names:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, src.parent)
+            mode = os.lstat(full).st_mode
+            if stat.S_ISLNK(mode):
+                expected[rel] = ("l", os.readlink(full))
+            elif stat.S_ISDIR(mode):
+                expected[rel] = ("d",)
+            elif stat.S_ISREG(mode):
+                expected[rel] = ("f", os.path.getsize(full), _hash_file(full))
+    return expected
+
+
+def check_tar(src: Path, tar_path: Path) -> tuple[int, int]:
+    """Read the tar back and compare it with src: same names, kinds, link targets, sizes and file
+    hashes. Returns (files, bytes). Raises RuntimeError on any difference."""
+    expected = _tar_expected(src)
+    found: dict[str, tuple] = {}
+    with tarfile.open(tar_path, "r:gz") as t:
+        for m in t:
+            name = m.name.rstrip("/")
+            if m.issym():
+                found[name] = ("l", m.linkname)
+            elif m.isdir():
+                found[name] = ("d",)
+            elif m.isreg():
+                h = hashlib.sha256()
+                f = t.extractfile(m)
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+                found[name] = ("f", m.size, h.hexdigest())
+            else:
+                found[name] = ("?", m.type)
+    if found != expected:
+        diff = sorted(set(found) ^ set(expected) | {k for k in found.keys() & expected.keys() if found[k] != expected[k]})
+        raise RuntimeError(f"verify failed: {tar_path} differs from {src} at {diff[:3]}")
+    files = [v for v in expected.values() if v[0] == "f"]
+    return len(files), sum(v[1] for v in files)
+
+
+def tar_verified(src: Path, dest: Path) -> tuple[int, int]:
+    """Pack src (a dir) into the gzip tar dest, symlinks kept as symlinks, then verify it by
+    reading it back. Returns (files, bytes)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(dest, "w:gz") as t:
+        t.add(src, arcname=src.name)
+    return check_tar(src, dest)
+
+
+def untar(tar_path: Path, into: Path) -> tuple[int, int]:
+    """Unpack a dev-space tar into the dir `into`. Returns (files, bytes). Our own archive, so
+    links are restored as they were."""
+    with tarfile.open(tar_path, "r:gz") as t:
+        t.extractall(into, filter="fully_trusted")
+        files = [m for m in t.getmembers() if m.isreg()]
+    return len(files), sum(m.size for m in files)
 
 
 def _append_jsonl(path: Path, record: dict) -> None:
@@ -993,7 +1066,7 @@ class Runner:
                 if exclude.hit(full):
                     return f"excluded by rule: contains {os.path.relpath(full, unit.parent)}"
         if rule.action == "archive":
-            return exfat_problem(unit)
+            return exfat_problem(unit, packed=rule.pack == "tar")
         return None
 
     def act(self, job: Job, units: list[Path], skipped: list[Skip], not_due: int, kept_newest: int) -> None:
@@ -1023,7 +1096,7 @@ class Runner:
         self.result.skipped += skipped
         for unit in units:
             unit_du = measure([unit])[0] if not self.dry_run else 0
-            dest = archive_dest(self.cfg, project.name, unit) if rule.action == "archive" else None
+            dest = archive_dest(self.cfg, project.name, unit, rule.pack) if rule.action == "archive" else None
             if not self.dry_run:
                 if rule.action == "delete":
                     self.delete(unit, [c for c in companions if str(c).startswith(str(unit))])
@@ -1059,13 +1132,17 @@ class Runner:
     def archive(self, project: Project, rule: Rule, unit: Path, dest: Path) -> Path:
         if dest.exists() or dest.is_symlink():
             # an earlier archive of the same path, restored since: keep it, archive beside it
-            dest = dest.with_name(f"{dest.name}.{time.strftime('%Y%m%dT%H%M%S')}")
+            stamp = time.strftime('%Y%m%dT%H%M%S')
+            if rule.pack == "tar":
+                dest = dest.with_name(f"{dest.name[:-len(TAR_SUFFIX)]}.{stamp}{TAR_SUFFIX}")
+            else:
+                dest = dest.with_name(f"{dest.name}.{stamp}")
             if dest.exists():
                 raise RuntimeError(f"archive destination already exists: {dest}")
         partial = dest.with_name(f"{dest.name}.partial-{os.getpid()}")
         if partial.exists():
             _rmtree(partial)
-        files, size = copy_verified(unit, partial)
+        files, size = tar_verified(unit, partial) if rule.pack == "tar" else copy_verified(unit, partial)
         partial.rename(dest)
         parked = self.trash() / f"{len(os.listdir(self.trash()))}-{unit.name}"
         unit.rename(parked)
@@ -1077,6 +1154,7 @@ class Runner:
         record = {
             "ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "event": "archive",
             "project": project.name, "rule": rule.id, "src": str(unit), "dest": str(dest), "files": files, "bytes": size,
+            "pack": rule.pack,
         }
         _append_jsonl(self.cfg.settings.archive_root / "MANIFEST.jsonl", record)
         _append_jsonl(self.cfg.settings.state_dir / "archive-manifest.jsonl", record)
@@ -1175,9 +1253,16 @@ def restore(cfg: Config, path: Path, dry_run: bool, out: TextIO = sys.stdout) ->
         print(f"[dry-run] would copy {target} back to {path}", file=out)
         return 0
     staging = path.with_name(f"{path.name}.restoring-{os.getpid()}")
-    files, size = copy_verified(target, staging)
-    path.unlink()
-    staging.rename(path)
+    if target.is_file() and target.name.endswith(TAR_SUFFIX):
+        staging.mkdir()
+        files, size = untar(target, staging)
+        path.unlink()
+        (staging / path.name).rename(path)
+        staging.rmdir()
+    else:
+        files, size = copy_verified(target, staging)
+        path.unlink()
+        staging.rename(path)
     record = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "event": "restore", "src": str(target), "dest": str(path), "files": files, "bytes": size}
     _append_jsonl(cfg.settings.archive_root / "MANIFEST.jsonl", record)
     _append_jsonl(cfg.settings.state_dir / "archive-manifest.jsonl", record)

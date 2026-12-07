@@ -274,6 +274,31 @@ exclude = ["tmp/keep-me", "tmp/*/secret.env"]
         self.assertIn('not ignored', reasons[str(root / 'notes/draft.md')])
         self.assertTrue(self.home.exists())
 
+    def test_a_rule_can_delete_a_whole_nested_clone(self):
+        root, cfg = self.project(
+            """
+[[projects.p.rules]]
+id = "clones"
+why = "t"
+action = "delete"
+when = "daily"
+paths = ["tmp/research/*"]
+age_days = 14
+"""
+        )
+        for name in ('clean', 'dirty'):
+            repo = root / f'tmp/research/{name}'
+            write(repo / 'a.py', 'x', age_days=30)
+            git(repo, 'init', '-q')
+            git(repo, 'add', '.')
+            git(repo, 'commit', '-qm', 'c', days_ago=30)
+            age(repo, 30)
+        write(root / 'tmp/research/dirty/new.py', 'unsaved', age_days=3)  # recent work keeps a clone
+        result, _ = self.run_clean(cfg)
+        # the outer repo ignores tmp/, so a clone inside it is just a dir: it goes whole, .git too
+        self.assertEqual(self.done_paths(result), [str(root / 'tmp/research/clean')])
+        self.assertTrue((root / 'tmp/research/dirty/new.py').exists())
+
     def test_symlink_escaping_project_is_never_followed(self):
         outside = write(self.home / 'outside/tmp/x/DerivedData/a.o', age_days=30).parent
         root, cfg = self.project("""
@@ -474,6 +499,82 @@ age_days = 14
         reasons = self.skipped(result)
         self.assertEqual(len(reasons), 5)
         self.assertTrue(all('exFAT' in r or 'secret' in r for r in reasons.values()), reasons)
+
+    def setup_tar_project(self):
+        root = make_repo(self.code / 'p')
+        cfg = self.config(f"""
+[projects.p]
+root = "{root}"
+[[projects.p.rules]]
+id = "evidence-tar"
+why = "t"
+action = "archive"
+pack = "tar"
+when = "daily"
+paths = ["tmp/20??-??-??-*"]
+age_days = 14
+""")
+        return root, cfg
+
+    def test_tar_pack_archives_what_exfat_cannot_hold_and_restores_it(self):
+        root, cfg = self.setup_tar_project()
+        unit = root / 'tmp/2026-10-01-task'
+        write(unit / 'repo/.git/HEAD', 'ref', age_days=20)
+        write(unit / 'a:b.txt', 'colon', age_days=20)
+        write(unit / 'sub/real.md', 'real', age_days=20)
+        os.symlink('real.md', unit / 'sub/link.md')
+        os.symlink('/nonexistent/elsewhere', unit / 'dangling')
+        age(unit, 20)
+        result, _ = self.run_clean(cfg)
+        self.assertEqual(self.done_paths(result), [str(unit)])
+        dest = Path(os.readlink(unit))
+        self.assertTrue(dest.is_file())
+        self.assertTrue(dest.name.endswith('.dev-space.tar.gz'), dest)
+        self.assertTrue(dest.is_relative_to(self.archive / 'p'))
+        self.assertIn('tar', (self.archive / 'MANIFEST.jsonl').read_text())
+        result, _ = self.run_clean(cfg)  # the symlink left behind is not archived again
+        self.assertEqual(result.done, [])
+        ds.restore(cfg, unit, dry_run=False, out=io.StringIO())
+        self.assertFalse(unit.is_symlink())
+        self.assertEqual((unit / 'repo/.git/HEAD').read_text(), 'ref')
+        self.assertEqual((unit / 'a:b.txt').read_text(), 'colon')
+        self.assertEqual(os.readlink(unit / 'sub/link.md'), 'real.md')
+        self.assertEqual(os.readlink(unit / 'dangling'), '/nonexistent/elsewhere')
+        self.assertAlmostEqual((unit / 'sub/real.md').stat().st_mtime, NOW - 20 * DAY, delta=2)
+        self.assertTrue(dest.exists())  # the LaCie copy stays
+
+    def test_tar_pack_still_refuses_secrets_and_a_dirty_archive_is_never_linked(self):
+        root, cfg = self.setup_tar_project()
+        write(root / 'tmp/2026-10-01-env/.env', 'TOKEN=1', age_days=20)
+        write(root / 'tmp/2026-10-02-pem/test/key.pem', 'k', age_days=20)
+        result, _ = self.run_clean(cfg)
+        self.assertEqual(result.done, [])
+        self.assertEqual(len(self.skipped(result)), 2)
+        self.assertTrue(all('secret' in r for r in self.skipped(result).values()))
+        self.assertTrue((root / 'tmp/2026-10-01-env/.env').exists())
+
+    def test_tar_pack_verify_catches_a_corrupted_archive(self):
+        src = self.home / 'src'
+        write(src / 'a.md', 'a' * 5000)
+        dest = self.home / 'out.dev-space.tar.gz'
+        ds.tar_verified(src, dest)
+        data = bytearray(dest.read_bytes())
+        with gzip.open(dest, 'wb') as f:  # rewrite with different content, same names
+            import tarfile
+            with tarfile.open(fileobj=f, mode='w') as t:
+                info = tarfile.TarInfo('src/a.md')
+                info.size = 5000
+                t.addfile(info, io.BytesIO(b'b' * 5000))
+        with self.assertRaises(RuntimeError):
+            ds.check_tar(src, dest)
+        self.assertTrue(data)
+
+    def test_pack_is_only_valid_for_archive_and_known_values(self):
+        base = '[projects.p]\nroot = "/x"\n[[projects.p.rules]]\nid="r"\nwhy="t"\npaths=["tmp/*"]\n'
+        with self.assertRaises(ds.ConfigError):
+            self.config(base + 'action="archive"\npack="zip"\n')
+        with self.assertRaises(ds.ConfigError):
+            self.config(base + 'action="delete"\npack="tar"\n')
 
     def test_archive_skipped_when_volume_missing(self):
         root, cfg = self.setup_project()
