@@ -106,8 +106,59 @@ class LaunchAgents:
                 launchctl(action, f'{domain}/{label}')
 
 
+SCHEDULE_EVENT = re.compile(
+    r'^\s*(wakepoweron|wake|poweron|sleep|shutdown)\s+at\s+(\d{1,2}):(\d{2})([AP]M)\s+(.+?)\s*$'
+)
+SCHEDULE_PRESETS = {
+    'sleep-0130-wake-0530': ('01:30', '05:30'),
+    'sleep-0500-wake-0600': ('05:00', '06:00'),
+}
+
+
+def to_24h(hour: str, minute: str, meridiem: str) -> str:
+    h = int(hour) % 12 + (12 if meridiem == 'PM' else 0)
+    return f'{h:02d}:{minute}'
+
+
+def read_sleep_schedule() -> Observation:
+    result = subprocess.run(['/usr/bin/pmset', '-g', 'sched'], capture_output=True, text=True, timeout=10)
+    if result.returncode:
+        raise RuntimeError(f'pmset -g sched: {result.stderr.strip() or result.returncode}')
+    events = {}
+    in_repeating = False
+    for line in result.stdout.splitlines():
+        if line.startswith('Repeating power events'):
+            in_repeating = True
+        elif not line.startswith(' '):
+            in_repeating = False
+        elif in_repeating and (match := SCHEDULE_EVENT.match(line)):
+            kind, hour, minute, meridiem, days = match.groups()
+            events['sleep' if kind in ('sleep', 'shutdown') else 'wake'] = f'{to_24h(hour, minute, meridiem)} ({days})'
+    sleep, wake = events.get('sleep', 'none'), events.get('wake', 'none')
+    actual = 'custom'
+    for name, (preset_sleep, preset_wake) in SCHEDULE_PRESETS.items():
+        if sleep == f'{preset_sleep} (every day)' and wake == f'{preset_wake} (every day)':
+            actual = name
+    return Observation(actual, {'sleep': sleep, 'wake': wake})
+
+
+def apply_sleep_schedule(value: str, before: Observation) -> None:
+    """pmset repeat needs root: try passwordless sudo, otherwise tell the user the exact command."""
+    sleep, wake = SCHEDULE_PRESETS[value]
+    command = ['pmset', 'repeat', 'wakeorpoweron', 'MTWRFSU', f'{wake}:00', 'sleep', 'MTWRFSU', f'{sleep}:00']
+    result = subprocess.run(['/usr/bin/sudo', '-n', *command], capture_output=True, text=True, timeout=10)
+    if result.returncode:
+        raise RuntimeError(f'needs root. Run it yourself, then repeat this `set` to verify: sudo {" ".join(command)}')
+
+
 PHOTOS_AGENTS = LaunchAgents(('com.apple.mediaanalysisd', 'com.apple.photoanalysisd'))
 TWEAKS = {
+    'sleep-schedule': Tweak(
+        'Daily scheduled sleep and wake (pmset repeat, every day). Only these two events; other power settings untouched.',
+        tuple(SCHEDULE_PRESETS),
+        read_sleep_schedule,
+        apply_sleep_schedule,
+    ),
     'photos-analysis': Tweak(
         'Allow background Photos library analysis for the current macOS user.',
         ('on', 'off'),

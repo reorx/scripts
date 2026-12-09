@@ -30,6 +30,10 @@ The script owns `~/.local/state/systools/tweaks.json`. Use the script to read or
 
 Disabling these agents can reduce background `photolibraryd` launches and the resulting FSEvents history replays. Opening Photos or picking photos in another app can still start `photolibraryd`. Face recognition, Memories, and analysis-based search in Photos can stop updating. A macOS update may reset the overrides, so read `status` after updating.
 
+### Daily scheduled sleep and wake
+
+`sleep-schedule` records which of the daily `pmset repeat` schedules is wanted: `sleep-0130-wake-0530` or `sleep-0500-wake-0600` (add other pairs to `SCHEDULE_PRESETS`). It reads `pmset -g sched` live and reports `custom` for anything else. It touches only those two events. `set` needs root: without passwordless sudo it saves the request (`pending`), prints the exact `sudo pmset repeat …` command and fails. After the user has run it, run the same `set` again to mark it verified. The scheduled sleep is carried out about 10 minutes after the set time (01:30 → 01:40).
+
 ## Port Management
 
 ### Check / kill process on a port
@@ -539,6 +543,7 @@ uv run test_mac_keepawake.py     # 20 behaviour tests (e2e part skips while a re
 - `on` while a session runs **replaces** it (new 24h window from now), never stacks. Durations need a unit (`8h`, `90m`, `1h30m`, `45s`); over 24h is rejected, not clamped.
 - The deadline is enforced by the watcher, not by caffeinate's `-t`, because `-t` isn't guaranteed to count time spent asleep (lid closed, Apple menu › Sleep); `-t` is only a backstop if the watcher hangs, `-w` kills caffeinate if the watcher dies.
 - The watcher is started with `realpath(sys.executable)`: `uv run --script` executes from a temp env under `~/.cache/uv/builds-v0/` that uv deletes as soon as `on` exits.
+- **It holds off the scheduled `pmset repeat sleep`** (verified 2026-12-10 on this Mac mini, on AC): at 01:40 the log shows `Entering DarkWake state due to 'Software Sleep'` instead of `Entering Sleep state`, the display turns off and processes keep running until the scheduled wake. This is the way to skip one night's sleep without sudo. `PreventUserIdleSystemSleep` alone (e.g. Claude Code's `caffeinate -i`, USB audio) does not stop it; `-s` is what counts.
 - Still sleeps on: closing the lid **without** an external display (closed-display mode needs display + power), Apple menu › Sleep, critically low battery. `-s` only has effect on AC; `-i` covers battery.
 - Log: `~/Library/Logs/mac-keepawake.log` (`ON` / `OFF <reason>` lines; `MAC_KEEPAWAKE_LOG` overrides it, used by the tests).
 
