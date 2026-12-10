@@ -309,7 +309,7 @@ mac-dev-cleanup --selftest
 - **Which browser owns a clone can't come from `lsof` or `codesign -dv <pid>`:** every clone of one version hard-links the same executable inode, so both name an arbitrary sibling. Launch time does: the clone's birth time is 0–1s after the browser's start in every case seen. The window is 30s before to 300s after, erring towards keeping.
 - The step runs after the agent-browser step, so it also takes the clones of sessions that step had to SIGKILL. Clones are renamed into a trash dir before deletion, so a browser deleting its own clone at the same moment can't make the step fail. Trash a crashed run left behind is deleted after an hour.
 
-**Scheduled run:** a launchd agent runs the full cleanup **daily at 06:00** (30min after the 5:30AM `pmset repeat wakepoweron`; system sleep is disabled so the machine is reliably awake). Plist lives in the repo at `launchd/com.reorx.mac-dev-cleanup.plist`, symlinked to `~/Library/LaunchAgents/`. Log: `~/Library/Logs/mac-dev-cleanup.log` (each run is stamped — the script prints a timestamp header whenever stdout is not a TTY).
+**Scheduled run:** a launchd agent runs the full cleanup **daily at 06:00** (the time of the scheduled wake since 2026-12-10, see `sleep-schedule`; system sleep is disabled so the machine is reliably awake otherwise). Plist lives in the repo at `launchd/com.reorx.mac-dev-cleanup.plist`, symlinked to `~/Library/LaunchAgents/`. Log: `~/Library/Logs/mac-dev-cleanup.log` (each run is stamped — the script prints a timestamp header whenever stdout is not a TTY).
 
 ```bash
 launchctl print gui/$(id -u)/com.reorx.mac-dev-cleanup   # status, run count, calendar trigger
@@ -319,7 +319,7 @@ launchctl bootout gui/$(id -u)/com.reorx.mac-dev-cleanup        # unload
 
 It deliberately has **no `RunAtLoad`** — the job kills browsers and simulators, so it must only fire on schedule, never on login or reload. For the same reason, don't `kickstart` it just to test the cargo step; run `mac-dev-cleanup --only cargo` instead. The plist's `PATH` includes `~/.cargo/bin` for that step; after editing the plist, `bootout` + `bootstrap` it, because launchd reads it only at load.
 
-A second agent, `com.reorx.mac-dev-cleanup-games` (`launchd/com.reorx.mac-dev-cleanup-games.plist`, also symlinked), runs `mac-dev-cleanup --only games` **daily at 23:00**, ahead of the 01:30 scheduled sleep, and logs to the same file. It is a separate job because a plist has only one `ProgramArguments`, and games must stay out of the 06:00 default run. Same rules apply: no `RunAtLoad`, and `kickstart` it only when no game is running or when you mean to close them.
+A second agent, `com.reorx.mac-dev-cleanup-games` (`launchd/com.reorx.mac-dev-cleanup-games.plist`, also symlinked), runs `mac-dev-cleanup --only games` **daily at 23:00**, ahead of the 05:00 scheduled sleep, and logs to the same file. It is a separate job because a plist has only one `ProgramArguments`, and games must stay out of the 06:00 default run. Same rules apply: no `RunAtLoad`, and `kickstart` it only when no game is running or when you mean to close them.
 
 **Typical scenarios:**
 - "Why is my mac hot / loud / slow?" → run `mac-health`; if load or temp is high, run `mac-dev-cleanup --dry-run` **before** investigating anything else — this has been the top cause
