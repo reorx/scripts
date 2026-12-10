@@ -580,7 +580,7 @@ Day codes (pmset): `M`=Mon `T`=Tue `W`=Wed `R`=Thu `F`=Fri `S`=Sat `U`=Sun. Defa
 - `--wake` and `--sleep` must be given together (pmset stores exactly one of each); to change only one time, pass the current value for the other.
 - Status view also prints relevant `pmset -g` settings (sleep, standby, powernap, womp, etc.) for context.
 - One-off system wake events (calendar alarms, DND timers) shown under "Scheduled power events" are macOS-managed and not touched by this script.
-- Sudo caveat for agents: if sudo cannot prompt for a password in the session, ask the user to run the set/clear command themselves (e.g. via the `!` prefix in Claude Code).
+- Sudo caveat for agents: sudo cannot prompt for a password in an agent session, nor under Claude Code's `!` prefix (`sudo: a terminal is required`). Ask the user to run the command in a real terminal. If they are at this Mac's screen, `osascript -e 'do shell script "pmset repeat …" with administrator privileges'` shows a password dialog and works under `!`.
 
 **Typical scenarios:**
 - "What's my mac's sleep schedule?" → run with no args
