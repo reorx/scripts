@@ -900,7 +900,7 @@ def build_code_index(root: Path) -> CodeIndex:
         here = Path(dirpath)
         if "node_modules" in dirs and (here / "node_modules/.pnpm").is_dir():
             index.node_modules.append(here / "node_modules")
-        if ".venv" in dirs:
+        if ".venv" in dirs or ".venv" in files:  # a file: uv's centralized project env, by path
             index.venvs.append(here / ".venv")
         dirs[:] = sorted(
             d for d in dirs
@@ -1277,22 +1277,30 @@ def cleanup_cargo(keep_days: int, max_size: str, dry_run: bool) -> int:
 # --force it deletes every cached environment, including the ones those jobs run from.
 # This section does the same garbage collection by hand, leaving in-use entries alone.
 #
-# The cache layout of uv 0.9.17 (CacheBucket::to_str in crates/uv-cache/src/lib.rs).
-# uv bumps a bucket's version whenever its format changes, so a uv binary that does not
-# contain every one of these names lays the cache out differently, and is left alone.
-UV_BUCKETS = (
-    "sdists-v9",
-    "flat-index-v2",
-    "git-v0",
-    "interpreter-v4",
-    "simple-v18",
-    "wheels-v5",
-    "archive-v0",
-    "builds-v0",
-    "environments-v2",
-    "python-v0",
-    "binaries-v0",
+# The cache layouts this step knows (CacheBucket::to_str in crates/uv-cache/src/lib.rs at each
+# release). uv bumps a bucket's version whenever its format changes, so a uv binary is matched
+# to the one layout whose every bucket name it contains; a uv matching none (or two) is left alone.
+@dataclass(frozen=True)
+class UvLayout:
+    version: str  # the uv release the names and the assumptions below were checked against
+    buckets: tuple[str, ...]
+    wheels: str  # <index>/<name>/<version>-<tags> symlinks into archive-v0, with .http pointers
+    sdists: str  # wheels built from source, symlinks into archive-v0, with .http/.rev pointers
+    simple: str  # index metadata, an HTTP cache
+
+
+_UV_COMMON = ("sdists-v9", "git-v0", "interpreter-v4", "archive-v0", "builds-v0", "environments-v2", "python-v0", "binaries-v0")
+UV_LAYOUTS = (
+    UvLayout("0.9.17", (*_UV_COMMON, "flat-index-v2", "simple-v18", "wheels-v5"), "wheels-v5", "sdists-v9", "simple-v18"),
+    # 0.12.7 (checked 2026-12-10 against its source and yrel's cache): links are relative, an
+    # extracted wheel's archive id is its content digest (one archive, possibly several links),
+    # osv-v0 caches vulnerability records, and a project's .venv may link into environments-v2
+    # (the centralized-project-envs preview). Pointers still name archives by id, and a pointer
+    # to a missing archive is still ignored (CachedWheel::from_http_pointer).
+    UvLayout("0.12.7", (*_UV_COMMON, "flat-index-v4", "simple-v24", "wheels-v6", "osv-v0"), "wheels-v6", "sdists-v9", "simple-v24"),
 )
+UV_ARCHIVE = "archive-v0"
+UV_ENVIRONMENTS = "environments-v2"
 UV_MARKERS = {"CACHEDIR.TAG", ".gitignore", ".git", ".lock"}
 UV_TRASH_PREFIX = TRASH_PREFIX
 # An install persists an archive first and links it after; anything younger may be mid-install.
@@ -1309,7 +1317,6 @@ UV_KIND_LABELS = {
 # A `uv run --script` env whose script still exists under ~/Code is kept this long: uv keeps no
 # last-use time, so even a script run daily gets its env rebuilt (a clone, seconds) this often.
 UV_SCRIPT_ENV_DAYS = 30
-UV_INDEX_BUCKET = "simple-v18"
 
 
 @dataclass
@@ -1321,10 +1328,11 @@ class UvRemoval:
     links: list[Path] = field(default_factory=list)
 
 
-def uv_layout_matches(binary: Path) -> bool:
-    """Whether this uv binary was built with every bucket name in UV_BUCKETS."""
+def uv_layout_for(binary: Path) -> UvLayout | None:
+    """The one known layout whose every bucket name this uv binary contains, else None."""
     data = binary.read_bytes()
-    return all(name.encode() in data for name in UV_BUCKETS)
+    matches = [lay for lay in UV_LAYOUTS if all(name.encode() in data for name in lay.buckets)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def young_uv_holders(holders: set[int], ps_rows: list[tuple], self_pid: int, min_age: int) -> list[int]:
@@ -1338,9 +1346,9 @@ def young_uv_holders(holders: set[int], ps_rows: list[tuple], self_pid: int, min
     return sorted(p for p in holders - ancestors if p in ages and ages[p] < min_age)
 
 
-def uv_archive_links(cache: Path) -> dict[str, dict[str, list[Path]]]:
+def uv_archive_links(cache: Path, layout: UvLayout) -> dict[str, dict[str, list[Path]]]:
     """Archive id → {"wheels" | "sdists" | "envs": [symlinks pointing at that archive]}."""
-    archive_root = os.path.realpath(cache / "archive-v0")
+    archive_root = os.path.realpath(cache / UV_ARCHIVE)
     found: dict[str, dict[str, list[Path]]] = {}
 
     def add(source: str, path: Path) -> None:
@@ -1348,15 +1356,15 @@ def uv_archive_links(cache: Path) -> dict[str, dict[str, list[Path]]]:
         if os.path.dirname(target) == archive_root:
             found.setdefault(os.path.basename(target), {}).setdefault(source, []).append(path)
 
-    for source, bucket in (("wheels", "wheels-v5"), ("sdists", "sdists-v9")):
+    for source, bucket in (("wheels", layout.wheels), ("sdists", layout.sdists)):
         for dirpath, dirs, files in os.walk(cache / bucket):
             dirs[:] = [d for d in dirs if d != "src"]  # unpacked source trees, as uv skips them too
             for name in dirs + files:
                 if os.path.islink(os.path.join(dirpath, name)):
                     add(source, Path(dirpath, name))
     # Cached environments (`uv run --with`, uvx) are environments-v2/<interpreter>/<hash> links;
-    # the other entries there are `uv run --script` environments, real venvs not worth walking.
-    for top in sorted((cache / "environments-v2").glob("*")):
+    # the other entries there are real venvs (`uv run --script`, centralized project envs).
+    for top in sorted((cache / UV_ENVIRONMENTS).glob("*")):
         if top.is_symlink():
             add("envs", top)
         elif top.is_dir() and not (top / "pyvenv.cfg").exists():
@@ -1366,10 +1374,31 @@ def uv_archive_links(cache: Path) -> dict[str, dict[str, list[Path]]]:
     return found
 
 
-def uv_pointer_bytes(cache: Path) -> bytes:
+def uv_linked_envs(environments: Path, venvs: Iterable[Path]) -> set[str]:
+    """Real paths of the environments-v2 entries a project's .venv points at.
+
+    uv's centralized project envs (a preview in 0.12) live in the cache, and the project's
+    .venv is a symlink to one, or a file holding its path. uv rebuilds a missing one on the
+    next `uv run`, but until then the .venv dangles, so they are kept while it points there.
+    """
+    root = os.path.realpath(environments) + os.sep
+    found = set()
+    for venv in venvs:
+        if venv.is_symlink():
+            target = os.path.realpath(venv)
+        elif venv.is_file():
+            target = os.path.realpath(venv.parent / venv.read_text(errors="replace").strip())
+        else:
+            continue
+        if target.startswith(root):
+            found.add(target)
+    return found
+
+
+def uv_pointer_bytes(cache: Path, layout: UvLayout) -> bytes:
     """All .http/.rev pointer files, concatenated. They name archives by id inside msgpack."""
     chunks = []
-    for bucket in ("wheels-v5", "sdists-v9"):
+    for bucket in (layout.wheels, layout.sdists):
         for dirpath, dirs, files in os.walk(cache / bucket):
             dirs[:] = [d for d in dirs if d != "src"]
             chunks += [Path(dirpath, f).read_bytes() for f in files if f.endswith((".http", ".rev"))]
@@ -1378,11 +1407,13 @@ def uv_pointer_bytes(cache: Path) -> bytes:
 
 def plan_uv_cleanup(
     cache: Path,
+    layout: UvLayout,
     keep_days: int,
     ps_output: str,
     now: float,
     pins: set[tuple[str, str]] | None = None,
     scripts: set[str] | None = None,
+    linked_envs: set[str] | None = None,
 ) -> tuple[list[UvRemoval], list[str]]:
     """What to delete from the cache. Returns (removals, entries kept only because a process uses them).
 
@@ -1391,7 +1422,7 @@ def plan_uv_cleanup(
     an active project's lock or .venv pins (`pins`), and for UV_SCRIPT_ENV_DAYS the env of a
     script that still exists (`scripts`, file names). The rest is downloaded once more or
     rebuilt from the archives. Wheels built from source stay, since rebuilding them takes
-    minutes and a toolchain.
+    minutes and a toolchain, and so do envs a project's .venv points at (`linked_envs`).
     """
     grace_cutoff = now - UV_GRACE_SECONDS
     age_cutoff = now - keep_days * 86400
@@ -1411,31 +1442,34 @@ def plan_uv_cleanup(
         removals.append(UvRemoval(kind, path, links))
 
     for entry in sorted(cache.iterdir()):
-        if entry.name not in UV_BUCKETS and entry.name not in UV_MARKERS:
+        if entry.name not in layout.buckets and entry.name not in UV_MARKERS:
             consider("stale", entry, grace_cutoff)
 
-    links_by_id = uv_archive_links(cache)
-    pointers = uv_pointer_bytes(cache)
-    for archive in sorted((cache / "archive-v0").iterdir()):
+    linked = linked_envs or set()
+    links_by_id = uv_archive_links(cache, layout)
+    pointers = uv_pointer_bytes(cache, layout)
+    for archive in sorted((cache / UV_ARCHIVE).iterdir()):
         sources = links_by_id.get(archive.name, {})
         links = [lk for group in sources.values() for lk in group]
         if not sources:
             if archive.name.encode() not in pointers:
                 consider("orphan", archive, grace_cutoff)
         elif set(sources) == {"wheels"}:
-            if pins is not None and any(uv_wheel_key(cache, lk) in pins for lk in links):
+            if pins is not None and any(uv_wheel_key(cache, layout, lk) in pins for lk in links):
                 continue
             consider("wheel", archive, age_cutoff, links)
-        elif set(sources) == {"envs"}:
+        elif set(sources) == {"envs"} and os.path.realpath(archive) not in linked:
             consider("env", archive, age_cutoff, links)
 
     script_cutoff = now - UV_SCRIPT_ENV_DAYS * 86400
-    for cfg in sorted((cache / "environments-v2").glob("*/pyvenv.cfg")):
+    for cfg in sorted((cache / UV_ENVIRONMENTS).glob("*/pyvenv.cfg")):
+        if os.path.realpath(cfg.parent) in linked:
+            continue
         kept_script = scripts is not None and uv_env_prompt(cfg) in scripts
         consider("env", cfg.parent, script_cutoff if kept_script else age_cutoff)
 
     # The index's HTTP cache: a missing entry is fetched again on the next resolve.
-    for dirpath, _dirs, files in os.walk(cache / UV_INDEX_BUCKET):
+    for dirpath, _dirs, files in os.walk(cache / layout.simple):
         for name in files:
             path = Path(dirpath, name)
             if path.lstat().st_mtime < age_cutoff:
@@ -1443,9 +1477,9 @@ def plan_uv_cleanup(
     return removals, in_use
 
 
-def uv_wheel_key(cache: Path, link: Path) -> tuple[str, str] | None:
-    """wheels-v5/<index>/<name>/<version>-<tags> → (normalized name, version)."""
-    parts = link.relative_to(cache / "wheels-v5").parts
+def uv_wheel_key(cache: Path, layout: UvLayout, link: Path) -> tuple[str, str] | None:
+    """wheels-v*/<index>/<name>/<version>-<tags> → (normalized name, version)."""
+    parts = link.relative_to(cache / layout.wheels).parts
     return (norm_dist(parts[-2]), wheel_version(parts[-1])) if len(parts) >= 2 else None
 
 
@@ -1529,12 +1563,13 @@ def cleanup_uv(keep_days: int, dry_run: bool) -> int:
     if not uv:
         print("uv not found, skipped")
         return 0
-    if not uv_layout_matches(Path(uv).resolve()):
+    layout = uv_layout_for(Path(uv).resolve())
+    if layout is None:
         version = run([uv, "--version"]).stdout.strip()
-        print(f"{DANGER_MARKER} {version} lays out its cache differently, skipped (update UV_BUCKETS)")
+        print(f"{DANGER_MARKER} {version} lays out its cache in a way this step doesn't know, skipped (add it to UV_LAYOUTS)")
         return 0
     cache = Path(run([uv, "cache", "dir"]).stdout.strip())
-    if not (cache / "archive-v0").is_dir():
+    if not (cache / UV_ARCHIVE).is_dir():
         print(f"no uv cache at {cache}, nothing to clean")
         return 0
 
@@ -1548,11 +1583,15 @@ def cleanup_uv(keep_days: int, dry_run: bool) -> int:
     now = time.time()
     index = code_index()
     pins = uv_refs(index, now)
+    linked = uv_linked_envs(cache / UV_ENVIRONMENTS, index.venvs)
     removals, in_use = plan_uv_cleanup(
-        cache, keep_days, "\n".join(row[-1] for row in ps_rows), now, pins=pins, scripts=index.scripts
+        cache, layout, keep_days, "\n".join(row[-1] for row in ps_rows), now,
+        pins=pins, scripts=index.scripts, linked_envs=linked,
     )
     before = dir_size(cache)
-    print(f"  {cache}  {human_bytes(before)}  (keeping {len(pins)} pins of active projects, {len(index.scripts)} scripts' envs)")
+    linked_note = f", {len(linked)} project envs .venv links to" if linked else ""
+    print(f"  {cache}  {human_bytes(before)}  (layout of uv {layout.version}; keeping {len(pins)} pins of active "
+          f"projects, {len(index.scripts)} scripts' envs{linked_note})")
     for kind, label in UV_KIND_LABELS.items():
         items = [i for i in removals if i.kind == kind]
         if not items:
@@ -1786,6 +1825,16 @@ PNPM_BUSY_RE = re.compile(
 )
 PNPM_ENTRY_RE = re.compile(r"^((?:@[^+]+\+)?[^@]+)@([^_]+)")
 PNPM_INDEX_RE = re.compile(r"^[0-9a-f]+-(.+)\.json$")
+# Stores are found from `pnpm store path` plus every node_modules' .modules.yaml `storeDir`:
+# pnpm 12 reports store/v11, but runs a project's `packageManager: pnpm@10` with pnpm 10, which
+# installs into store/v10. Only a v10 store (index/ of json files, files/) is cleaned. pnpm 11+'s
+# own store keeps its index in SQLite (index.db, msgpack rows), which this step doesn't edit.
+# A v10 store is cleaned only while every node_modules installed from it has a layout whose
+# .pnpm dir names pnpm_key reads (layoutVersion 5: pnpm 9 and 10).
+PNPM_MODULES_LAYOUTS = {"5"}
+# Metadata cache dirs: <cache>/metadata* (pnpm 10), <cache>/v11/metadata* (pnpm 11), and
+# <cache>/v12/metadata* (pnpm 12, .jsonl files). All are HTTP caches, refetched when missing.
+PNPM_METADATA_DIRS = ("", "v11", "v12")
 
 
 def pnpm_key(entry: str) -> str | None:
@@ -1809,6 +1858,60 @@ def index_files(body: dict) -> Iterator[dict]:
     for effect in (body.get("sideEffects") or {}).values():
         if isinstance(effect, dict):
             yield from (effect.get("added") or {}).values()
+
+
+def pnpm_modules_yaml(node_modules: Path) -> dict[str, str]:
+    """Top-level scalar keys of node_modules/.modules.yaml (storeDir, layoutVersion, …)."""
+    try:
+        text = (node_modules / ".modules.yaml").read_text(errors="replace")
+    except OSError:
+        return {}
+    return {m.group(1): m.group(2).strip().strip("'\"") for m in re.finditer(r"^(\w+):[ \t]*(\S.*)$", text, re.M)}
+
+
+def pnpm_store_layout(store: Path) -> str:
+    """'v10' (index/ of json files and files/), 'sqlite' (index.db: pnpm 11+), 'missing' or 'unknown'."""
+    if not store.exists():
+        return "missing"
+    if (store / "index.db").exists():
+        return "sqlite"
+    if store.name == "v10" and (store / "index").is_dir() and (store / "files").is_dir():
+        return "v10"
+    if store.name == "v3" and (store / "files").is_dir():
+        return "v3"  # pnpm 7-9: index jsons among the files; not cleaned
+    return "unknown"
+
+
+def plan_pnpm_stores(store_path: Path, node_modules: Iterable[Path]) -> tuple[list[Path], list[tuple[Path, str, bool]]]:
+    """(v10 stores to clean, [(store, why it is left alone, whether that needs a look)]).
+
+    Stores that don't exist are not listed. Those of other pnpm versions are expected; a v10
+    store the step can't read, or one it has never seen, is worth a warning.
+    """
+    users: dict[Path, list[tuple[Path, dict[str, str]]]] = {store_path: []}
+    for nm in node_modules:
+        info = pnpm_modules_yaml(nm)
+        if info.get("storeDir"):
+            users.setdefault(Path(info["storeDir"]), []).append((nm, info))
+    clean, left = [], []
+    for store in sorted(users):
+        layout = pnpm_store_layout(store)
+        if layout == "missing":
+            continue
+        if layout == "sqlite":
+            left.append((store, "index in SQLite (pnpm 11+), not cleaned by this step", False))
+        elif layout == "v3":
+            left.append((store, "a pnpm 7-9 store, not cleaned by this step", False))
+        elif layout == "unknown":
+            left.append((store, "a layout this step doesn't know", True))
+        else:
+            odd = [(nm, i) for nm, i in users[store] if i.get("layoutVersion") not in PNPM_MODULES_LAYOUTS]
+            if odd:
+                nm, info = odd[0]
+                left.append((store, f"{nm} has node_modules layout {info.get('layoutVersion')!r}, whose names this step can't read", True))
+            else:
+                clean.append(store)
+    return clean, left
 
 
 def pnpm_nm_keys(node_modules: Iterable[Path]) -> set[str]:
@@ -1859,14 +1962,15 @@ def plan_pnpm_dlx(dlx: Path, ps_output: str, keep_days: int, now: float) -> tupl
             continue
         link = key / "pkg"
         current = os.path.realpath(link) if link.is_symlink() else None
-        expired = current is None or link.lstat().st_mtime < cutoff
+        # No pkg link: never finished installing, or a layout without one. Its own age then.
+        expired = (link if current else key).lstat().st_mtime < cutoff
         runs = [r for r in sorted(key.iterdir()) if r.is_dir() and not r.is_symlink()]
         running = [r for r in runs if f"{r}/" in ps_output]
         if expired and not running:
             drop.append(key)
             continue
         for r in runs:
-            if r in running or (not expired and os.path.realpath(r) == current):
+            if r in running or (not expired and current in (None, os.path.realpath(r))):
                 kept_nm.append(r / "node_modules")
             else:
                 drop.append(r)
@@ -1876,7 +1980,8 @@ def plan_pnpm_dlx(dlx: Path, ps_output: str, keep_days: int, now: float) -> tupl
 def plan_pnpm_metadata(caches: Path, keep_days: int, now: float) -> list[Path]:
     """Registry metadata files older than keep_days (pnpm rewrites a file whenever it refetches it)."""
     cutoff = now - keep_days * 86400
-    roots = [p for base in (caches, caches / "v11") if base.is_dir() for p in base.iterdir() if p.is_dir() and p.name.startswith("metadata")]
+    bases = [caches / sub if sub else caches for sub in PNPM_METADATA_DIRS]
+    roots = [p for base in bases if base.is_dir() for p in base.iterdir() if p.is_dir() and p.name.startswith("metadata")]
     drop = []
     for root in roots:
         for dirpath, _dirs, files in os.walk(root):
@@ -1891,11 +1996,7 @@ def cleanup_pnpm(keep_days: int, dry_run: bool) -> int:
     if not pnpm:
         print("pnpm not found, skipped")
         return 0
-    store = Path(run([pnpm, "store", "path"]).stdout.strip())
-    if store.name != "v10" or not (store / "index").is_dir() or not (store / "files").is_dir():
-        version = run([pnpm, "--version"]).stdout.strip()
-        print(f"{DANGER_MARKER} pnpm {version} keeps its store as {store}, a layout this step doesn't know; skipped")
-        return 0
+    store_path = Path(run([pnpm, "store", "path"]).stdout.strip())
     ps_rows = parse_ps(ps_snapshot())
     busy = busy_pids(PNPM_BUSY_RE, ps_rows)
     if busy:
@@ -1908,14 +2009,22 @@ def cleanup_pnpm(keep_days: int, dry_run: bool) -> int:
     ps_output = "\n".join(row[-1] for row in ps_rows)
     dlx_drop, dlx_nm = plan_pnpm_dlx(dlx, ps_output, keep_days, now) if dlx.is_dir() else ([], [])
     node_modules = [*code_index().node_modules, *sorted(Path.home().glob("Library/pnpm/global/*/node_modules")), *dlx_nm]
-    try:
-        index_drop, file_drop = plan_pnpm_store(store, pnpm_nm_keys(node_modules), keep_days, now)
-    except ValueError as e:
-        print(f"  {DANGER_MARKER} a kept store index is unreadable ({e}); store skipped")
-        index_drop, file_drop = [], []
+    stores, left = plan_pnpm_stores(store_path, node_modules)
+    for store, why, warn in left:
+        print(f"  {DANGER_MARKER + ' ' if warn else ''}left alone: {store} ({why})")
+    nm_keys = pnpm_nm_keys(node_modules)
+    index_drop, file_drop = [], []
+    for store in stores:
+        try:
+            drops = plan_pnpm_store(store, nm_keys, keep_days, now)
+        except ValueError as e:
+            print(f"  {DANGER_MARKER} a kept index in {store} is unreadable ({e}); that store skipped")
+            continue
+        index_drop += drops[0]
+        file_drop += drops[1]
+        print(f"  {store}  ({len(node_modules)} node_modules keep their packages)")
     meta_drop = plan_pnpm_metadata(caches, keep_days, now)
 
-    print(f"  {store}  ({len(node_modules)} node_modules keep their packages)")
     if not (dlx_drop or index_drop or file_drop or meta_drop):
         print("nothing to clean")
         return 0
@@ -1927,7 +2036,7 @@ def cleanup_pnpm(keep_days: int, dry_run: bool) -> int:
         print(f"[dry-run] would remove du {human_bytes(total)}, real {human_bytes(real)} ({len(file_drop)} store files)")
         return total
 
-    free_before = volume_free(store)
+    free_before = volume_free(Path.home())
     if dlx_drop:
         trash = make_trash(dlx)
         try:
@@ -1938,7 +2047,7 @@ def cleanup_pnpm(keep_days: int, dry_run: bool) -> int:
             shutil.rmtree(trash)
     for path in index_drop + file_drop + meta_drop:
         path.unlink(missing_ok=True)
-    print(f"✅ done, volume free +{human_bytes(max(volume_free(store) - free_before, 0))}")
+    print(f"✅ done, volume free +{human_bytes(max(volume_free(Path.home()) - free_before, 0))}")
     return total
 
 
@@ -2740,13 +2849,14 @@ def selftest_code_index() -> None:
         runner = _write(proj / "bin/runme", "#!/usr/bin/env -S uv run --script\n# /// script\n# ///\n")
         runner.chmod(0o755)
         _write(proj / "plain.py", "print(1)\n")
+        _write(code / "central/.venv", "/Users/me/.cache/uv/environments-v2/central-cpython3.12-0123")
         _write(proj / "tmp/copy/go.mod", "module copy\n")
         (proj / "tmp/copy/node_modules/.pnpm").mkdir(parents=True)
         _write(code / "go/pkg/mod/example.com/m@v1/go.mod", "module m\n")
         index = build_code_index(code)
         check("go.mod dirs, not tmp copies or the module cache", index.go_mods, [proj])
         check("uv and pylock lock files", sorted(index.locks), [proj / "uv.lock", proj / "web/pylock.toml"])
-        check("project venvs", index.venvs, [proj / ".venv"])
+        check("project venvs, and .venv files naming a centralized uv env", sorted(index.venvs), [code / "central/.venv", proj / ".venv"])
         check("pnpm node_modules, not descended into, not under tmp", index.node_modules, [proj / "node_modules"])
         check("PEP 723 scripts by file name, with or without .py", index.scripts, {"tool.py", "runme"})
 
@@ -2894,7 +3004,7 @@ def selftest_uv_refs() -> None:
         gone_script_env = entry(cache / "environments-v2/deleted-0123456789abcdef", 10, prompt="deleted.py")
         old_index = _write(cache / "simple-v18/pypi/requests.rkyv", "x", days=10, now=now)
         new_index = _write(cache / "simple-v18/pypi/httpx.rkyv", "x", days=1, now=now)
-        removals, _ = plan_uv_cleanup(cache, keep_days=7, ps_output="", now=now,
+        removals, _ = plan_uv_cleanup(cache, UV_LAYOUTS[0], keep_days=7, ps_output="", now=now,
                                       pins={("typing-extensions", "4.12.2")}, scripts={"brewer.py"})
         removed = {i.path for i in removals}
         check("SAFETY: an old wheel an active lock pins is kept", pinned in removed, False)
@@ -2904,6 +3014,169 @@ def selftest_uv_refs() -> None:
         check("a script env whose script is gone goes after 7 days", gone_script_env in removed, True)
         check("index metadata past 7 days goes", old_index in removed, True)
         check("recent index metadata stays", new_index in removed, False)
+
+
+def selftest_uv_layouts() -> None:
+    print("\nuv: cache layouts of the uv versions this step knows")
+    old, new = (next(lay for lay in UV_LAYOUTS if lay.version == v) for v in ("0.9.17", "0.12.7"))
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "uv"
+        for layout in (old, new):
+            binary.write_bytes(b"\x00junk" + "".join(layout.buckets).encode() + b"more")
+            check(f"a uv built with the bucket names of {layout.version} gets that layout", uv_layout_for(binary), layout)
+        binary.write_bytes("".join(new.buckets).replace("wheels-v6", "wheels-v7").encode())
+        check("a uv whose wheel bucket moved on again → no layout, skip", uv_layout_for(binary), None)
+        binary.write_bytes("".join(old.buckets + new.buckets).encode())
+        check("SAFETY: a uv naming the buckets of two layouts → no layout, skip", uv_layout_for(binary), None)
+    check("0.12.7 adds the osv bucket and moves flat-index, simple and wheels",
+          sorted(set(new.buckets) - set(old.buckets)), ["flat-index-v4", "osv-v0", "simple-v24", "wheels-v6"])
+
+    # uv 0.12.7: relative symlinks, wheels-v6, simple-v24, osv-v0, centralized project envs.
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = Path(tmp) / "uv"
+        code = Path(tmp) / "Code"
+        now = time.time()
+        archive = cache / "archive-v0"
+        for name in ("CACHEDIR.TAG", ".gitignore", ".lock"):
+            _write(cache / name, "")
+
+        def entry(path: Path, days: float, prompt: str | None = None) -> Path:
+            path.mkdir(parents=True)
+            if prompt is not None:
+                (path / "pyvenv.cfg").write_text(f"uv = 0.12.7\nprompt = {prompt}\n")
+            return _aged(path, days, now)
+
+        def rel_link(path: Path, target: Path) -> Path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(os.path.relpath(target, path.parent))  # uv 0.12 writes relative links
+            return path
+
+        for bucket in ("osv-v0", "flat-index-v4", "simple-v24", "wheels-v6", "sdists-v9", "environments-v2"):
+            (cache / bucket).mkdir(parents=True, exist_ok=True)
+            _aged(cache / bucket, 40, now)
+        stale_bucket = entry(cache / "wheels-v5", 40)  # left by the uv before the upgrade
+        pinned = entry(archive / "_fpz8dredcddVllr", 40)
+        pinned_link = rel_link(cache / "wheels-v6/pypi/typing-extensions/4.12.2-py3-none-any", pinned)
+        unpinned = entry(archive / "-Qh5aOklWQXVA9sd", 40)
+        unpinned_link = rel_link(cache / "wheels-v6/pypi/numpy/1.0.0-cp312-cp312-macosx_11_0_arm64", unpinned)
+        _write(cache / "wheels-v6/pypi/numpy/1.0.0-cp312-cp312-macosx_11_0_arm64.http", b"\x95" + unpinned.name.encode())
+        _write(cache / "wheels-v6/pypi/numpy/1.0.0-cp312-cp312-macosx_11_0_arm64.msgpack", b"\x85metadata")
+        built = entry(archive / "BUILTxxxxxxxxxxx", 40)
+        rel_link(cache / "sdists-v9/pypi/bar/1.0/ZAPSr997186RP1-b/bar-1.0-py3-none-any", built)
+        pointer_only = entry(archive / "POINTERONLYxxxxx", 10)
+        _write(cache / "wheels-v6/pypi/baz/2.0-py3-none-any.http", b"\xb5" + pointer_only.name.encode())
+        orphan = entry(archive / "ORPHANxxxxxxxxxx", 10)
+        cached_env = entry(archive / "CACHEDENVxxxxxxx", 40, prompt="")
+        cached_env_link = rel_link(cache / "environments-v2/dbe2a568911969aa/0831ba576e286e5f", cached_env)
+        script_env = entry(cache / "environments-v2/override-config-91f728e89a9e10b9", 40, prompt="override_config.py")
+        project_env = entry(cache / "environments-v2/proj-cpython3.12-0123456789abcdef", 40, prompt="proj")
+        gone_project_env = entry(cache / "environments-v2/gone-cpython3.12-fedcba9876543210", 40, prompt="gone")
+        file_env = entry(cache / "environments-v2/other-cpython3.12-00112233aabbccdd", 40, prompt="other")
+        (code / "proj").mkdir(parents=True)
+        (code / "proj/.venv").symlink_to(project_env)  # uv's centralized project env: .venv links into the cache
+        _write(code / "other/.venv", str(file_env))  # …or holds its path
+        old_index = _write(cache / "simple-v24/pypi/requests.rkyv", "x", days=10, now=now)
+        new_index = _write(cache / "simple-v24/pypi/httpx.rkyv", "x", days=1, now=now)
+        osv = _write(cache / "osv-v0/vulnerability/GHSA-xxxx.msgpack", "x", days=40, now=now)
+
+        check("wheels-v6 link → (name, version)", uv_wheel_key(cache, new, pinned_link), ("typing-extensions", "4.12.2"))
+        linked = uv_linked_envs(cache / "environments-v2", [code / "proj/.venv", code / "other/.venv"])
+        check("a project's .venv linking into the cache, or naming it, marks that env",
+              linked, {os.path.realpath(project_env), os.path.realpath(file_env)})
+        removals, _ = plan_uv_cleanup(cache, new, keep_days=7, ps_output="", now=now,
+                                      pins={("typing-extensions", "4.12.2")}, scripts=set(), linked_envs=linked)
+        removed = {i.path for i in removals}
+        by_kind: dict[str, list[str]] = {}
+        for item in removals:
+            by_kind.setdefault(item.kind, []).append(item.path.name)
+        check("the bucket an older uv left behind goes", by_kind.get("stale"), [stale_bucket.name])
+        check("an unpinned old wheel goes, found through its relative link", by_kind.get("wheel"), [unpinned.name])
+        check("a wheel goes with its wheels-v6 link", next(i.links for i in removals if i.path == unpinned), [unpinned_link])
+        check("an unreferenced archive goes", by_kind.get("orphan"), [orphan.name])
+        check("old cached and script envs, and a project env no .venv points at, go",
+              sorted(by_kind.get("env", [])), sorted([cached_env.name, script_env.name, gone_project_env.name]))
+        check("a cached env goes with its relative environments-v2 link",
+              next(i.links for i in removals if i.path == cached_env), [cached_env_link])
+        check("simple-v24 metadata past 7 days goes", old_index in removed, True)
+        for what, path in [
+            ("an old wheel an active lock pins", pinned),
+            ("a wheel built from source", built),
+            ("an archive only a wheels-v6 .http pointer names", pointer_only),
+            ("the env a project's .venv links to (uv recreates it, but the .venv would dangle)", project_env),
+            ("the env a project's .venv file names", file_env),
+            ("recent simple-v24 metadata", new_index),
+            ("the osv bucket and its files", osv),
+            ("the osv bucket", cache / "osv-v0"),
+            ("the flat-index-v4 bucket", cache / "flat-index-v4"),
+        ]:
+            check(f"SAFETY: keeps {what}", path in removed, False)
+
+
+def selftest_pnpm_stores() -> None:
+    print("\npnpm: which stores, in which layout")
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        v10 = home / "store/v10"
+        (v10 / "index").mkdir(parents=True)
+        (v10 / "files").mkdir(parents=True)
+        v11 = home / "store/v11"
+        _write(v11 / "index.db", b"SQLite format 3\x00")
+        (v11 / "files").mkdir()
+        v3 = home / "store/v3"
+        (v3 / "files").mkdir(parents=True)
+        missing = home / "store/v12"
+        check("store layouts", [pnpm_store_layout(p) for p in (v10, v11, v3, missing, home / "store")],
+              ["v10", "sqlite", "v3", "missing", "unknown"])
+
+        def node_modules(name: str, store: Path, layout: str = "5") -> Path:
+            nm = home / name / "node_modules"
+            (nm / ".pnpm").mkdir(parents=True)
+            (nm / ".modules.yaml").write_text(
+                f"hoistPattern:\n  - '*'\nlayoutVersion: {layout}\nnodeLinker: isolated\n"
+                f"packageManager: pnpm@10.15.0\nstoreDir: {store}\nvirtualStoreDir: .pnpm\n"
+            )
+            return nm
+
+        web = node_modules("web", v10)
+        check(".modules.yaml top-level keys", {k: v for k, v in pnpm_modules_yaml(web).items() if k in ("storeDir", "layoutVersion")},
+              {"storeDir": str(v10), "layoutVersion": "5"})
+        check("no .modules.yaml → nothing", pnpm_modules_yaml(home / "nowhere/node_modules"), {})
+
+        # pnpm 12 reports its own store (v11, never created on yrel), while every project pins
+        # packageManager pnpm@10, whose engine installs into store/v10.
+        clean, left = plan_pnpm_stores(missing, [web])
+        check("pnpm 12: the v10 store the projects' pnpm 10 installs into is cleaned", clean, [v10])
+        check("pnpm 12: a store pnpm reports but never created is not mentioned", left, [])
+        clean, left = plan_pnpm_stores(v10, [web])
+        check("pnpm 10: its own store is cleaned once", clean, [v10])
+
+        old = node_modules("old", v3)
+        clean, left = plan_pnpm_stores(v11, [web, old])
+        check("SAFETY: the SQLite store of pnpm 11+ and a pnpm 9 store are left alone",
+              (clean, [(p, warn) for p, _, warn in left]), ([v10], [(v11, False), (v3, False)]))
+        future = node_modules("future", v10, layout="6")
+        clean, left = plan_pnpm_stores(v10, [web, future])
+        check("SAFETY: a v10 store a node_modules of an unknown layout installed from is left alone",
+              (clean, [(p, warn) for p, _, warn in left]), ([], [(v10, True)]))
+
+        caches = home / "Caches/pnpm"
+        now = time.time()
+        v12_meta = _write(caches / "v12/metadata/https%3A+registry.npmjs.org/pnpm.jsonl", "{}", days=10, now=now)
+        v12_full = _write(caches / "v12/metadata-full/https%3A+registry.npmjs.org/@pnpm/exe.jsonl", "{}", days=10, now=now)
+        v12_fresh = _write(caches / "v12/metadata/https%3A+registry.npmjs.org/react.jsonl", "{}", days=1, now=now)
+        drop = plan_pnpm_metadata(caches, keep_days=7, now=now)
+        check("pnpm 12's v12 metadata past 7 days goes", sorted(drop), sorted([v12_meta, v12_full]))
+        check("SAFETY: recent v12 metadata stays", v12_fresh in drop, False)
+
+        dlx = caches / "dlx"
+        no_link_new = dlx / "k-new/19aa-1"
+        no_link_new.mkdir(parents=True)
+        no_link_old = dlx / "k-old/18aa-1"
+        no_link_old.mkdir(parents=True)
+        _aged(dlx / "k-old", 30, now)
+        drop, _ = plan_pnpm_dlx(dlx, "", keep_days=7, now=now)
+        check("SAFETY: a dlx command without a pkg link yet (being installed) is kept until it is old",
+              drop, [dlx / "k-old"])
 
 
 def selftest_go() -> None:
@@ -3549,14 +3822,14 @@ def selftest() -> int:
     # games are closed only by the explicit `--only games` evening job.
     check("games are not in the default targets", "games" in DEFAULT_TARGETS, False)
 
-    print("\nuv: uv_layout_matches")
+    print("\nuv: uv_layout_for")
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / "uv"
         # Rust packs string literals back to back, with no separator.
-        binary.write_bytes(b"\x00junk" + "".join(UV_BUCKETS).encode() + b"more")
-        check("a uv built with every bucket name we know", uv_layout_matches(binary), True)
-        binary.write_bytes("".join(UV_BUCKETS).replace("wheels-v5", "wheels-v6").encode())
-        check("a uv whose wheel bucket moved on → skip", uv_layout_matches(binary), False)
+        binary.write_bytes(b"\x00junk" + "".join(UV_LAYOUTS[0].buckets).encode() + b"more")
+        check("a uv built with every bucket name of a layout we know", uv_layout_for(binary), UV_LAYOUTS[0])
+        binary.write_bytes("".join(UV_LAYOUTS[0].buckets).replace("wheels-v5", "wheels-v6").encode())
+        check("a uv between known layouts (only its wheel bucket moved on) → skip", uv_layout_for(binary), None)
 
     print("\nuv: young_uv_holders")
     rows = parse_ps(UV_PS_FIXTURE)
@@ -3618,7 +3891,7 @@ def selftest() -> int:
             f"{cache}/environments-v2/1111aaaa/3333cccc/bin/python -m some_tool\n"
         )
 
-        removals, in_use = plan_uv_cleanup(cache, keep_days=90, ps_output=ps_output, now=now)
+        removals, in_use = plan_uv_cleanup(cache, UV_LAYOUTS[0], keep_days=90, ps_output=ps_output, now=now)
         by_kind: dict[str, list[str]] = {}
         for item in removals:
             by_kind.setdefault(item.kind, []).append(item.path.name)
@@ -3731,8 +4004,10 @@ def selftest() -> int:
     selftest_cargo_incremental()
     selftest_cargo_rearm()
     selftest_uv_refs()
+    selftest_uv_layouts()
     selftest_go()
     selftest_pnpm()
+    selftest_pnpm_stores()
     selftest_npm()
     selftest_codex()
     selftest_dev_space()
