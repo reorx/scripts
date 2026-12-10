@@ -190,5 +190,152 @@ class MacTweaksTest(unittest.TestCase):
             )
 
 
+SCHEDULE = 'sleep-schedule'
+ONE_OFF = "Scheduled power events:\n [0]  wake at 12/11/2026 03:00:00 by 'com.apple.alarm.user-visible'\n"
+
+
+def pmset_time(hhmm: str) -> str:
+    """Render HH:MM the way `pmset -g sched` prints it: 6:00AM, 12:30AM, 11:05PM."""
+    hour, minute = map(int, hhmm.split(':'))
+    return f'{hour % 12 or 12}:{minute:02d}{"AM" if hour < 12 else "PM"}'
+
+
+class SleepScheduleTest(unittest.TestCase):
+    """`pmset` and `sudo -n pmset` are faked; the real power schedule is never touched."""
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.state_dir = root / 'state'
+        self.state_file = self.state_dir / 'tweaks.json'
+        self.enterContext(patch.dict(main.__globals__, STATE_DIR=self.state_dir))
+        self.repeating = []  # lines under "Repeating power events:"
+        self.passwordless_sudo = True
+        self.mutations = []
+        self.pmset = self.enterContext(patch('subprocess.run', side_effect=self.fake_pmset))
+
+    def fake_pmset(self, argv, **kwargs):
+        if argv == ['/usr/bin/pmset', '-g', 'sched']:
+            output = ONE_OFF
+            if self.repeating:
+                output = 'Repeating power events:\n' + ''.join(f'  {line}\n' for line in self.repeating) + output
+            return subprocess.CompletedProcess(argv, 0, output, '')
+
+        self.assertEqual(argv[:3], ['/usr/bin/sudo', '-n', 'pmset'])
+        # The intent must be on disk before the first external side effect.
+        record = json.loads(self.state_file.read_text())[SCHEDULE]
+        self.assertIsNone(record['verified_at'])
+        command = argv[3:]
+        self.mutations.append(command)
+        if not self.passwordless_sudo:
+            return subprocess.CompletedProcess(argv, 1, '', 'sudo: a password is required')
+        if command == ['repeat', 'cancel']:
+            self.repeating = []
+        else:
+            _, wake_kind, wake_days, wake, sleep_kind, sleep_days, sleep = command
+            self.assertEqual(
+                (wake_kind, sleep_kind, wake_days, sleep_days), ('wakeorpoweron', 'sleep', 'MTWRFSU', 'MTWRFSU')
+            )
+            self.repeating = [
+                f'wakepoweron at {pmset_time(wake[:5])} every day',
+                f'sleep at {pmset_time(sleep[:5])} every day',
+            ]
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    def cli(self, *args, code=0):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main(list(args)), code, err.getvalue())
+        return out.getvalue(), err.getvalue()
+
+    def status(self):
+        output, _ = self.cli('status', SCHEDULE, '--json')
+        return json.loads(output)[SCHEDULE]
+
+    def test_list_offers_the_presets_and_off(self):
+        output, _ = self.cli('list')
+        self.assertIn(f'{SCHEDULE} (sleep-0130-wake-0530, sleep-0500-wake-0600, off)', output)
+        self.pmset.assert_not_called()
+
+    def test_no_repeating_events_reads_as_off_and_one_off_events_are_ignored(self):
+        status = self.status()
+        self.assertEqual(status['actual'], 'off')
+        self.assertEqual(status['components'], {'sleep': 'none', 'wake': 'none'})
+        self.assertEqual(status['state'], 'unmanaged')
+        self.assertFalse(self.state_dir.exists())
+
+    def test_status_names_a_preset_and_calls_anything_else_custom(self):
+        cases = {
+            ('wakepoweron at 6:00AM every day', 'sleep at 5:00AM every day'): 'sleep-0500-wake-0600',
+            ('wakepoweron at 5:30AM every day', 'sleep at 1:30AM every day'): 'sleep-0130-wake-0530',
+            ('wakepoweron at 6:00AM weekdays only', 'sleep at 5:00AM weekdays only'): 'custom',
+            ('wakepoweron at 7:00AM every day', 'sleep at 11:00PM every day'): 'custom',
+            ('wakepoweron at 6:00AM every day',): 'custom',
+        }
+        for lines, actual in cases.items():
+            with self.subTest(lines=lines):
+                self.repeating = list(lines)
+                self.assertEqual(self.status()['actual'], actual)
+
+    def test_shutdown_and_restart_count_as_the_sleep_event(self):
+        for kind in ('shutdown', 'restart'):
+            with self.subTest(kind=kind):
+                self.repeating = ['wake at 6:00AM every day', f'{kind} at 5:00AM every day']
+                status = self.status()
+                self.assertEqual(status['components'], {'sleep': '05:00 (every day)', 'wake': '06:00 (every day)'})
+                self.assertEqual(status['actual'], 'sleep-0500-wake-0600')
+
+    def test_any_time_pmset_prints_reads_back_as_24_hour(self):
+        randomizer = random.Random(1130)
+        times = ['00:00', '00:30', '12:00', '12:59', '23:59'] + [
+            f'{randomizer.randrange(24):02d}:{randomizer.randrange(60):02d}' for _ in range(50)
+        ]
+        for wake in times:
+            sleep = randomizer.choice(times)
+            self.repeating = [f'wakepoweron at {pmset_time(wake)} every day', f'sleep at {pmset_time(sleep)} every day']
+            self.assertEqual(
+                self.status()['components'], {'sleep': f'{sleep} (every day)', 'wake': f'{wake} (every day)'}
+            )
+
+    def test_set_preset_then_off_runs_pmset_and_verifies(self):
+        self.cli('set', SCHEDULE, 'sleep-0500-wake-0600')
+        self.assertEqual(
+            self.mutations, [['repeat', 'wakeorpoweron', 'MTWRFSU', '06:00:00', 'sleep', 'MTWRFSU', '05:00:00']]
+        )
+        status = self.status()
+        self.assertEqual(
+            (status['actual'], status['desired'], status['state']), ('sleep-0500-wake-0600',) * 2 + ('in-sync',)
+        )
+
+        self.cli('set', SCHEDULE, 'off')
+        self.assertEqual(self.mutations[1:], [['repeat', 'cancel']])
+        status = self.status()
+        self.assertEqual((status['actual'], status['desired'], status['state']), ('off', 'off', 'in-sync'))
+
+        self.cli('set', SCHEDULE, 'off')
+        self.assertEqual(len(self.mutations), 2)
+
+    def test_without_passwordless_sudo_set_prints_the_command_and_a_rerun_verifies(self):
+        self.repeating = ['wakepoweron at 6:00AM every day', 'sleep at 5:00AM every day']
+        self.passwordless_sudo = False
+        clock = iter(f'2026-12-10T0{hour}:00:00+00:00' for hour in range(10))
+        self.enterContext(patch.dict(main.__globals__, timestamp=lambda: next(clock)))
+        _, error = self.cli('set', SCHEDULE, 'off', code=1)
+        self.assertIn('sudo pmset repeat cancel', error)
+        pending = self.status()
+        self.assertEqual((pending['desired'], pending['state']), ('off', 'pending'))
+
+        self.repeating = []  # The user ran the printed command in a terminal.
+        self.cli('set', SCHEDULE, 'off')
+        self.assertEqual(len(self.mutations), 1)
+        status = self.status()
+        self.assertEqual(status['state'], 'in-sync')
+        self.assertEqual(status['requested_at'], pending['requested_at'])
+
+    def test_a_schedule_changed_elsewhere_shows_as_drift(self):
+        self.cli('set', SCHEDULE, 'sleep-0500-wake-0600')
+        self.repeating = ['wakepoweron at 7:00AM every day', 'sleep at 11:00PM every day']
+        status = self.status()
+        self.assertEqual((status['actual'], status['state']), ('custom', 'drift'))
+
+
 if __name__ == '__main__':
     unittest.main()

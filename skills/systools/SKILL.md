@@ -32,7 +32,9 @@ Disabling these agents can reduce background `photolibraryd` launches and the re
 
 ### Daily scheduled sleep and wake
 
-`sleep-schedule` records which of the daily `pmset repeat` schedules is wanted: `sleep-0130-wake-0530` or `sleep-0500-wake-0600` (add other pairs to `SCHEDULE_PRESETS`). It reads `pmset -g sched` live and reports `custom` for anything else. It touches only those two events. `set` needs root: without passwordless sudo it saves the request (`pending`), prints the exact `sudo pmset repeat …` command and fails. After the user has run it, run the same `set` again to mark it verified. The scheduled sleep is carried out about 10 minutes after the set time (01:30 → 01:40).
+`sleep-schedule` records which of the daily `pmset repeat` schedules is wanted: `sleep-0130-wake-0530` or `sleep-0500-wake-0600` (add other pairs to `SCHEDULE_PRESETS`), or `off` (`pmset repeat cancel`). It reads `pmset -g sched` live: no repeating event is `off`, anything that matches no preset is `custom`. A `shutdown` or `restart` event counts as the sleep event. It touches only those two events. This is the only way to change the schedule. `mac-sleep-schedule.py` is a read-only view. `set` needs root: without passwordless sudo it saves the request (`pending`), prints the exact `sudo pmset …` command and fails. Sudo can't ask for a password in an agent session or under Claude Code's `!` prefix (`sudo: a terminal is required`), so the user runs it in a real terminal. If they are at this Mac's screen, `osascript -e 'do shell script "pmset repeat …" with administrator privileges'` shows a password dialog and also works under `!`. After that, run the same `set` again: it marks the request verified and keeps its original `requested_at`. The scheduled sleep is carried out about 10 minutes after the set time (01:30 → 01:40).
+
+The times are also used elsewhere: `mac-dev-cleanup` runs at 06:00 and its games step at 23:00 (see "Scheduled run" below). Both are timed around this schedule, so after switching presets, check whether their plists should move too.
 
 ## Port Management
 
@@ -549,44 +551,23 @@ uv run test_mac_keepawake.py     # 20 behaviour tests (e2e part skips while a re
 
 ## macOS Sleep/Wake Schedule
 
-### View, set, or clear the daily wake/sleep schedule
+The daily schedule is the `sleep-schedule` tweak (see "Daily scheduled sleep and wake" above). Change it only with `mac-tweaks.py set sleep-schedule <value>`, so the request is recorded and verified. A schedule written any other way, including a hand-typed `pmset repeat`, shows up as `custom` and `drift` in `mac-tweaks.py status`.
 
-**Script:** `scripts/mac-sleep-schedule.py`
+### View the schedule and related power settings
 
-**Prerequisites:** macOS only. Uses `uv run --script` with Python ≥3.11 (no third-party deps). Wraps `pmset repeat` / `pmset -g sched`. Modifying the schedule requires sudo (the script prepends `sudo` itself); viewing status does not.
+**Script:** `scripts/mac-sleep-schedule.py` (read-only, no sudo)
 
-Thin, opinionated wrapper around `pmset repeat`, which stores exactly one repeating wake-like event and one sleep-like event with a shared day-of-week mask. The script mirrors that contract: set both times together, or clear both.
-
-**How to use:**
+It prints `pmset -g sched` in full, including the one-off wake events macOS schedules itself (calendar alarms, DND timers), and the `pmset -g` settings that decide how the Mac sleeps (sleep, standby, powernap, womp, …). Use it when diagnosing sleep. Use `mac-tweaks.py status sleep-schedule` to check the managed schedule.
 
 ```bash
-# Show current schedule + relevant power settings (no sudo)
 <skill-path>/scripts/mac-sleep-schedule.py
-
-# Set schedule for every day (requires sudo password if not root)
-<skill-path>/scripts/mac-sleep-schedule.py --wake 06:00 --sleep 23:00
-
-# Weekdays only
-<skill-path>/scripts/mac-sleep-schedule.py --wake 07:30 --sleep 23:30 --days MTWRF
-
-# Remove all repeating wake/sleep events
-<skill-path>/scripts/mac-sleep-schedule.py --clear
 ```
 
-Day codes (pmset): `M`=Mon `T`=Tue `W`=Wed `R`=Thu `F`=Fri `S`=Sat `U`=Sun. Default `MTWRFSU` = every day; `MTWRF` = weekdays; `SU` = weekend.
-
-**Notes:**
-
-- `--wake` and `--sleep` must be given together (pmset stores exactly one of each); to change only one time, pass the current value for the other.
-- Status view also prints relevant `pmset -g` settings (sleep, standby, powernap, womp, etc.) for context.
-- One-off system wake events (calendar alarms, DND timers) shown under "Scheduled power events" are macOS-managed and not touched by this script.
-- Sudo caveat for agents: sudo cannot prompt for a password in an agent session, nor under Claude Code's `!` prefix (`sudo: a terminal is required`). Ask the user to run the command in a real terminal. If they are at this Mac's screen, `osascript -e 'do shell script "pmset repeat …" with administrator privileges'` shows a password dialog and works under `!`.
-
 **Typical scenarios:**
-- "What's my mac's sleep schedule?" → run with no args
-- "Make my mac sleep at 1:30am and wake at 5:30am" → `--wake 05:30 --sleep 01:30`
-- "Change the auto-sleep time, keep wake as is" → run with no args first to read the current wake time, then set both
-- "Stop the scheduled sleep/wake" → `--clear`
+- "What's my mac's sleep schedule?" → `mac-tweaks.py status sleep-schedule`; add `mac-sleep-schedule.py` when the question is why it did or didn't sleep
+- "Make my mac sleep at 5:00 and wake at 6:00" → `mac-tweaks.py set sleep-schedule sleep-0500-wake-0600`. For a pair that isn't listed, first add it to `SCHEDULE_PRESETS` in `mac-tweaks.py`
+- "Stop the scheduled sleep/wake" → `mac-tweaks.py set sleep-schedule off`
+- "Skip tonight's sleep" → `mac-keepawake on` (no sudo, schedule left unchanged)
 
 ## macOS Background Task Management (Login Items & Extensions)
 

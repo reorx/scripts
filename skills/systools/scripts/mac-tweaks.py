@@ -107,7 +107,7 @@ class LaunchAgents:
 
 
 SCHEDULE_EVENT = re.compile(
-    r'^\s*(wakepoweron|wake|poweron|sleep|shutdown)\s+at\s+(\d{1,2}):(\d{2})([AP]M)\s+(.+?)\s*$'
+    r'^\s*(wakepoweron|wake|poweron|sleep|shutdown|restart)\s+at\s+(\d{1,2}):(\d{2})([AP]M)\s+(.+?)\s*$'
 )
 SCHEDULE_PRESETS = {
     'sleep-0130-wake-0530': ('01:30', '05:30'),
@@ -133,9 +133,11 @@ def read_sleep_schedule() -> Observation:
             in_repeating = False
         elif in_repeating and (match := SCHEDULE_EVENT.match(line)):
             kind, hour, minute, meridiem, days = match.groups()
-            events['sleep' if kind in ('sleep', 'shutdown') else 'wake'] = f'{to_24h(hour, minute, meridiem)} ({days})'
+            events['sleep' if kind in ('sleep', 'shutdown', 'restart') else 'wake'] = (
+                f'{to_24h(hour, minute, meridiem)} ({days})'
+            )
     sleep, wake = events.get('sleep', 'none'), events.get('wake', 'none')
-    actual = 'custom'
+    actual = 'off' if not events else 'custom'
     for name, (preset_sleep, preset_wake) in SCHEDULE_PRESETS.items():
         if sleep == f'{preset_sleep} (every day)' and wake == f'{preset_wake} (every day)':
             actual = name
@@ -144,8 +146,11 @@ def read_sleep_schedule() -> Observation:
 
 def apply_sleep_schedule(value: str, before: Observation) -> None:
     """pmset repeat needs root: try passwordless sudo, otherwise tell the user the exact command."""
-    sleep, wake = SCHEDULE_PRESETS[value]
-    command = ['pmset', 'repeat', 'wakeorpoweron', 'MTWRFSU', f'{wake}:00', 'sleep', 'MTWRFSU', f'{sleep}:00']
+    if value == 'off':
+        command = ['pmset', 'repeat', 'cancel']
+    else:
+        sleep, wake = SCHEDULE_PRESETS[value]
+        command = ['pmset', 'repeat', 'wakeorpoweron', 'MTWRFSU', f'{wake}:00', 'sleep', 'MTWRFSU', f'{sleep}:00']
     result = subprocess.run(['/usr/bin/sudo', '-n', *command], capture_output=True, text=True, timeout=10)
     if result.returncode:
         raise RuntimeError(f'needs root. Run it yourself, then repeat this `set` to verify: sudo {" ".join(command)}')
@@ -154,8 +159,9 @@ def apply_sleep_schedule(value: str, before: Observation) -> None:
 PHOTOS_AGENTS = LaunchAgents(('com.apple.mediaanalysisd', 'com.apple.photoanalysisd'))
 TWEAKS = {
     'sleep-schedule': Tweak(
-        'Daily scheduled sleep and wake (pmset repeat, every day). Only these two events; other power settings untouched.',
-        tuple(SCHEDULE_PRESETS),
+        'Daily scheduled sleep and wake (pmset repeat, every day); off cancels both. '
+        'Only these two events; other power settings untouched.',
+        (*SCHEDULE_PRESETS, 'off'),
         read_sleep_schedule,
         apply_sleep_schedule,
     ),
@@ -214,7 +220,8 @@ def set_tweak(name: str, value: str) -> tuple[Observation, Change]:
         if before.actual == value and previous and previous.desired == value and previous.verified_at:
             return before, previous
 
-        requested_at = timestamp()
+        retrying = previous and previous.desired == value and not previous.verified_at
+        requested_at = previous.requested_at if retrying else timestamp()
         changes[name] = Change(value, requested_at)
         write_changes(changes)
         if before.actual != value:
