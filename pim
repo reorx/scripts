@@ -14,7 +14,7 @@ opus    anthropic/claude-opus-5-5    high
 sol     openai/gpt-6.2-sol           high
 astra   openai/gpt-6.2-astra         medium
 terra   openai/gpt-6.1-terra         medium
-haiku   anthropic/claude-haiku-5-5   high
+haiku   anthropic/claude-haiku-5-5   medium
 "
 LEVELS="off minimal low medium high xhigh max"
 
